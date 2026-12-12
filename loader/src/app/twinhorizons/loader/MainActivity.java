@@ -297,7 +297,7 @@ public final class MainActivity extends Activity {
         } else if (state.error != null) {
             alert("The game files cannot be read: " + state.error + ". Open the game file again.");
         }
-        body("The publisher gives you one game file: TwinHorizons-<version>.thpack (about 6.5 GB). Download it to this phone, then tap Open game file and pick it.");
+        body("The publisher gives you one game file: TwinHorizons-full.thpack (about 6.5 GB). Download it to this phone, then tap Open game file and pick it.");
         note("You can also tap the downloaded file in Files or in your browser's downloads: it opens here.");
         primary(page, "Open game file", this::pickFile);
         note("Free space needed: about 13 GB (6.5 GB unpacked game files, 6 GB installed game). The downloaded file can be deleted after unpacking.");
