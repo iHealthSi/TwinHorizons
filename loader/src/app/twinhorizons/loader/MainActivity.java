@@ -242,7 +242,7 @@ public final class MainActivity extends Activity {
         label("B. Paste the activation code from the publisher");
         EditText input = new EditText(this);
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        input.setHint("THA2-…");
+        input.setHint("THA2-… or THA3-…");
         input.setHintTextColor(DIM);
         input.setTextColor(FG);
         input.setTextSize(13);
@@ -265,7 +265,7 @@ public final class MainActivity extends Activity {
         activate.setOnClickListener(v -> {
             String c = input.getText().toString().replaceAll("\\s", "");
             if (c.isEmpty()) { showField(fieldMessage, "Paste the activation code first."); return; }
-            if (!c.startsWith("THA2-")) { showField(fieldMessage, "An activation code starts with THA2-. Check that you copied all of it."); return; }
+            if (!c.startsWith("THA2-") && !c.startsWith("THA3-")) { showField(fieldMessage, "An activation code starts with THA2- or THA3-. Check that you copied all of it."); return; }
             activate.setEnabled(false);
             activate.setText("Checking…");
             fieldMessage.setVisibility(View.GONE);

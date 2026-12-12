@@ -1,5 +1,5 @@
 """Format test: files encrypted by th_pack.py decrypt with the loader's Java code (Thp.java) on a PC JDK, and any
-changed byte is refused by both; a THA2 activation code made by th_pack.py opens with the same RSA-OAEP settings the
+changed byte is refused by both; THA2 and THA3 activation codes made by th_pack.py open with the same RSA-OAEP settings the
 loader uses and yields every key. Usage: python test_format.py --java-home JDK"""
 import argparse
 import hashlib
@@ -34,8 +34,10 @@ public class Drive { public static void main(String[] a) throws Exception {
     byte[] raw = java.util.Base64.getUrlDecoder().decode(code.substring(5));
     Cipher rsa = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding");
     rsa.init(Cipher.DECRYPT_MODE, priv, new OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA1, PSource.PSpecified.DEFAULT));
-    byte[] seal = rsa.doFinal(java.util.Arrays.copyOfRange(raw, 0, 256));
-    app.twinhorizons.loader.Thp.Ring r = app.twinhorizons.loader.Thp.ring(seal, raw);
+    boolean v3 = code.startsWith("THA3-");
+    byte[] seal = rsa.doFinal(java.util.Arrays.copyOfRange(raw, v3 ? 14 : 0, v3 ? 270 : 256));
+    app.twinhorizons.loader.Thp.Ring r = v3 ? app.twinhorizons.loader.Thp.ring3(seal, raw, 270 + ((raw[1] & 2) != 0 ? 143 : 0))
+                                            : app.twinhorizons.loader.Thp.ring(seal, raw);
     for (java.util.Map.Entry<String, byte[]> e : r.keys.entrySet()) System.out.println(e.getKey() + " " + app.twinhorizons.loader.Thp.hex(e.getValue()));
     System.out.println("name " + r.name);
     return;
@@ -108,7 +110,15 @@ def main():
         ok = sorted(got[:3]) + [got[3]] == want
         failures += not ok
         print(('ok  ' if ok else 'FAIL'), 'THA2 activation opens with the loader settings and holds all 3 keys')
-        checks = len(files) + 1
+        # THA3 with a phone part and a PC part: the loader's code opens the phone part; the PC part opens in Python.
+        pc_id = th_pack.make_pc_id('pc password', kdf=(14, 8, 1))
+        code3 = th_pack.activation3('THD1-' + th_pack.b64url(spki), pc_id, ring, 'Tester')
+        (t / 'code3.txt').write_text(code3, encoding='ascii')
+        got = subprocess.run([jdk / 'java', '-cp', classes, 'Drive', 'ring', t / 'device.der', t / 'code3.txt'], capture_output=True, text=True, check=True).stdout.split('\n')
+        ok = sorted(got[:3]) + [got[3]] == want and th_pack.open_pc_code(code3, 'pc password') == (ring, 'Tester')
+        failures += not ok
+        print(('ok  ' if ok else 'FAIL'), 'THA3 activation: the loader opens its phone part, the password its PC part; same 3 keys')
+        checks = len(files) + 2
         for ok, label in release_file_checks(t, jdk, classes):
             checks += 1
             failures += not ok

@@ -9,10 +9,14 @@ Commands:
   keygen        --keys DIR                   make a new content key: DIR/content-<id>.key
   encrypt       IN OUT --key FILE            one file into a .thp file
   decrypt       IN OUT --keys DIR            one .thp file back (checks every chunk)
-  activate      --device-code THD1-... --keys DIR --name NAME [--log FILE]
-                                             print the activation code for one phone (all keys of DIR)
+  activate      --keys DIR --name NAME [--device-code THD1-...] [--pc-id THP1-...] [--log FILE]
+                                             print the activation code of one player (all keys of DIR): THA2 for a
+                                             phone only; THA3 when the player also (or only) uses a PC
   activate-all  --keys DIR --log FILE --out FILE
-                                             new activation codes for every phone in the log (after a keygen)
+                                             new activation codes for every player in the log (after a keygen)
+  extra         --input DIR --id ID --label TEXT --key FILE --sign P12 --password FILE --out FILE.thpack
+                                             an extra file (THX1): an optional folder of files for the PC tools,
+                                             encrypted with --key and signed; the loader refuses it
   release       --input DIR --keys DIR --key FILE --sign P12 --password FILE --out DIR [--previous DIR]
                                              build a release folder; --key is this release's new key
   pack          --folder DIR --out FILE.thpack [--update]
@@ -49,12 +53,16 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.serialization import pkcs12
 
 MAGIC = b'THP1'
 PACK_MAGIC = b'THR1'
+EXTRA_MAGIC = b'THX1'
+PC_INFO = b'twin-horizons pc slot v1'
+PC_KDF = (17, 8, 1)          # scrypt N = 2**17, r = 8, p = 1: 128 MiB, about a second on a PC
 PACK_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,95}\.thp')
 HEADER = 48
 CHUNK_LOG2 = 20
@@ -218,6 +226,131 @@ def activation(device_code, keys, name):
     sealed = public.encrypt(seal, padding.OAEP(mgf=padding.MGF1(hashes.SHA1()), algorithm=hashes.SHA256(), label=None))
     body = AESGCM(seal).encrypt(iv, ring, b'THA2')
     return 'THA2-' + b64url(sealed + iv + body), hashlib.sha256(unb64url(device_code[5:])).hexdigest()[:16]
+
+
+# ---------- PC use: the PC id (THP1) and the THA3 code ----------
+
+def pc_secret(password, salt, kdf=PC_KDF):
+    """The X25519 private key of a player's PC part: scrypt of the password; the same on any PC."""
+    n_log2, r, p = kdf
+    if not (14 <= n_log2 <= 20 and 1 <= r <= 16 and 1 <= p <= 4):
+        raise ValueError('unsupported password parameters')
+    raw = hashlib.scrypt(password.encode('utf8'), salt=salt, n=1 << n_log2, r=r, p=p, dklen=32,
+                         maxmem=256 * 1024 * 1024 + 1024 * 1024)
+    return X25519PrivateKey.from_private_bytes(raw)
+
+
+def x25519_raw(public):
+    return public.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+
+
+def make_pc_id(password, salt=None, kdf=PC_KDF):
+    """THP1: 01 | N log2 | r | p | salt 16 | X25519 public key 32 | first 4 bytes of SHA-256 of all before."""
+    salt = salt or secrets.token_bytes(16)
+    body = bytes([1, *kdf]) + salt + x25519_raw(pc_secret(password, salt, kdf).public_key())
+    return 'THP1-' + b64url(body + hashlib.sha256(body).digest()[:4])
+
+
+def parse_pc_id(pc_id):
+    """(kdf, salt, public key bytes) of a THP1 PC id; exits on a typo."""
+    pc_id = ''.join(pc_id.split())
+    if not pc_id.startswith('THP1-'):
+        sys.exit('a PC id starts with THP1-')
+    try:
+        raw = unb64url(pc_id[5:])
+    except ValueError:
+        sys.exit('the PC id is not complete: copy all of it')
+    if len(raw) != 56 or raw[0] != 1 or hashlib.sha256(raw[:52]).digest()[:4] != raw[52:]:
+        sys.exit('the PC id is not complete or has a typo: copy all of it')
+    return tuple(raw[1:4]), raw[4:20], raw[20:52]
+
+
+def activation3(device_code, pc_id, keys, name):
+    """THA3: 03 | flags (1 phone part, 2 PC part) | ring nonce 12 | [phone part] | [PC part] | ring.
+    Phone part: RSA-OAEP (SHA-256, MGF1 SHA-1) of the ring key R for the phone's device key (as THA2).
+    PC part: N log2 | r | p | salt 16 | PC public 32 | one-time public 32 | nonce 12 | AES-GCM of R (48), the AES key
+    = HKDF-SHA256(X25519(one-time, PC), salt = one-time public + PC public, info PC_INFO).
+    Ring: AES-256-GCM with R of the THA2 ring bytes, associated data b'THA3' + every byte before it."""
+    if not 0 < len(keys) < 256:
+        sys.exit('an activation carries 1 to 255 keys')
+    ring_key, iv = secrets.token_bytes(32), secrets.token_bytes(12)
+    flags, parts = 0, b''
+    if device_code:
+        device_code = ''.join(device_code.split())
+        if not device_code.startswith('THD1-'):
+            sys.exit('a device code starts with THD1-')
+        public = serialization.load_der_public_key(unb64url(device_code[5:]))
+        flags |= 1
+        parts += public.encrypt(ring_key, padding.OAEP(mgf=padding.MGF1(hashes.SHA1()), algorithm=hashes.SHA256(), label=None))
+    if pc_id:
+        kdf, salt, pc_public = parse_pc_id(pc_id)
+        once = X25519PrivateKey.generate()
+        once_public = x25519_raw(once.public_key())
+        shared = once.exchange(X25519PublicKey.from_public_bytes(pc_public))
+        wrap = HKDF(algorithm=hashes.SHA256(), length=32, salt=once_public + pc_public, info=PC_INFO).derive(shared)
+        iv2 = secrets.token_bytes(12)
+        flags |= 2
+        parts += bytes(kdf) + salt + pc_public + once_public + iv2 + AESGCM(wrap).encrypt(iv2, ring_key, b'THA3 pc')
+    if not flags:
+        sys.exit('give a device code, a PC id, or both')
+    head = bytes([3, flags]) + iv + parts
+    ring = b'\x02' + bytes([len(keys)]) + b''.join(kid + key for kid, key in sorted(keys.items())) + name.encode('utf8')[:64]
+    return 'THA3-' + b64url(head + AESGCM(ring_key).encrypt(iv, ring, b'THA3' + head))
+
+
+def parse_ring(ring):
+    """{key id: content key}, name of THA2/THA3 ring bytes."""
+    if len(ring) < 2 or ring[0] != 2 or len(ring) < 2 + 40 * ring[1]:
+        raise ValueError('not a key ring')
+    n = ring[1]
+    keys = {ring[2 + 40 * i:10 + 40 * i]: ring[10 + 40 * i:42 + 40 * i] for i in range(n)}
+    return keys, ring[2 + 40 * n:].decode('utf8', 'replace')
+
+
+def code_needs_password(code):
+    """True when the code has a PC part (a THA3 code with flag 2)."""
+    code = ''.join(code.split())
+    try:
+        raw = unb64url(code[5:]) if code.startswith('THA3-') else b''
+    except ValueError:
+        return False
+    return len(raw) > 2 and raw[0] == 3 and bool(raw[1] & 2)
+
+
+def open_pc_code(code, password):
+    """The content keys and name in the PC part of a THA3 code. Raises ValueError with a message for the player."""
+    code = ''.join(code.split())
+    if code.startswith('THA2-'):
+        raise ValueError('this code is for a phone only: ask the publisher for a code with a PC part (send your PC id)')
+    if not code.startswith('THA3-'):
+        raise ValueError('an activation code starts with THA3-')
+    try:
+        raw = unb64url(code[5:])
+    except ValueError:
+        raise ValueError('the code is not complete: copy all of it')
+    if len(raw) < 14 or raw[0] != 3:
+        raise ValueError('not a THA3 code')
+    flags, iv, at = raw[1], raw[2:14], 14
+    if not flags & 2:
+        raise ValueError('this code is for a phone only: ask the publisher for a code with a PC part (send your PC id)')
+    if flags & 1:
+        at += 256
+    slot = raw[at:at + 3 + 16 + 32 + 32 + 12 + 48]
+    if len(slot) != 143:
+        raise ValueError('the code is not complete: copy all of it')
+    kdf, salt, pc_public, once_public, iv2, sealed = slot[:3], slot[3:19], slot[19:51], slot[51:83], slot[83:95], slot[95:]
+    secret = pc_secret(password, salt, tuple(kdf))
+    if x25519_raw(secret.public_key()) != pc_public:
+        raise ValueError('wrong password (or a code made for another PC id)')
+    shared = secret.exchange(X25519PublicKey.from_public_bytes(once_public))
+    wrap = HKDF(algorithm=hashes.SHA256(), length=32, salt=once_public + pc_public, info=PC_INFO).derive(shared)
+    head_end = at + 143
+    try:
+        ring_key = AESGCM(wrap).decrypt(iv2, sealed, b'THA3 pc')
+        ring = AESGCM(ring_key).decrypt(iv, raw[head_end:], b'THA3' + raw[:head_end])
+    except Exception:
+        raise ValueError('the code is damaged: copy it again')
+    return parse_ring(ring)
 
 
 # ---------- release ----------
@@ -401,9 +534,10 @@ def cmd_release(a):
 
 # ---------- the release file (.thpack) ----------
 
-def write_pack(folder, names, release, sequence, update, out):
+def write_pack(folder, names, release, sequence, update, out, magic=PACK_MAGIC):
     """THR1: magic, u32 sequence, u8 kind (0 full, 1 update), u16+UTF-8 release id, u32 count, then per file u16+name,
-    u64 size, SHA-256; then the files' bytes in the same order. Big-endian. release.thp comes last."""
+    u64 size, SHA-256; then the files' bytes in the same order. Big-endian. release.thp comes last.
+    An extra file has the same layout with magic THX1 (the loader refuses it): sequence 0, kind 0, its id."""
     names = sorted(n for n in names if n != 'release.thp') + ['release.thp']
     for n in names:
         if not PACK_NAME.fullmatch(n) or '..' in n:
@@ -411,7 +545,7 @@ def write_pack(folder, names, release, sequence, update, out):
         if not (folder / n).is_file():
             sys.exit(f'{folder / n}: missing')
     rid = release.encode('utf8')
-    head = PACK_MAGIC + struct.pack('>IBH', sequence, 1 if update else 0, len(rid)) + rid + struct.pack('>I', len(names))
+    head = magic + struct.pack('>IBH', sequence, 1 if update else 0, len(rid)) + rid + struct.pack('>I', len(names))
     tmp = out.with_name(out.name + '.tmp')
     slots, total = [], 0
     with open(tmp, 'w+b') as o:
@@ -437,11 +571,13 @@ def write_pack(folder, names, release, sequence, update, out):
     return names, total
 
 
-def read_pack(path):
-    """Header of a THR1 file and every file's (offset, size); checks every SHA-256 and the total length."""
+def read_pack(path, check=True):
+    """Header of a THR1 (or THX1 extra) file and every file's (offset, size); checks every SHA-256 and the total
+    length (check=False: the header only, for a quick look)."""
     with open(path, 'rb') as f:
-        if f.read(4) != PACK_MAGIC:
-            raise SystemExit(f'{path}: not a THR1 release file')
+        magic = f.read(4)
+        if magic not in (PACK_MAGIC, EXTRA_MAGIC):
+            raise SystemExit(f'{path}: not a release file')
         sequence, kind, n = struct.unpack('>IBH', f.read(7))
         release = f.read(n).decode('utf8')
         (count,) = struct.unpack('>I', f.read(4))
@@ -454,6 +590,14 @@ def read_pack(path):
             (size,) = struct.unpack('>Q', f.read(8))
             rows.append((name, size, f.read(32)))
         entries, offset = {}, f.tell()
+        if not check:
+            for name, size, digest in rows:
+                entries[name] = (offset, size)
+                offset += size
+            if os.path.getsize(path) != offset:
+                raise SystemExit(f'{path}: wrong length (cut short or extended)')
+            return {'release': release, 'sequence': sequence, 'update': kind == 1, 'entries': entries,
+                    'extra': magic == EXTRA_MAGIC}
         for name, size, digest in rows:
             h, left = hashlib.sha256(), size
             while left:
@@ -468,7 +612,8 @@ def read_pack(path):
             offset += size
         if f.read(1):
             raise SystemExit(f'{path}: extra bytes at the end')
-    return {'release': release, 'sequence': sequence, 'update': kind == 1, 'entries': entries}
+    return {'release': release, 'sequence': sequence, 'update': kind == 1, 'entries': entries,
+            'extra': magic == EXTRA_MAGIC}
 
 
 class Slice:
@@ -531,6 +676,9 @@ def cmd_verify(a):
     body_bytes = base64.b64decode(index['body'])
     verify_sig(publisher, body_bytes, base64.b64decode(index['signature']))
     body = json.loads(body_bytes)
+    if a.pack and pack['extra']:
+        verify_extra(a.pack, body, index, present, opener, key_of)
+        return
     manifest_bytes = base64.b64decode(body['manifest'])
     verify_sig(publisher, manifest_bytes, base64.b64decode(body['manifestSignature']))
     manifest = json.loads(manifest_bytes)
@@ -558,14 +706,100 @@ def cmd_verify(a):
                       'game': body['game']['file'], 'signatures': 'ok', 'decryption': 'ok'}, indent=1))
 
 
-def log_activation(log, name, device, keys, device_code):
-    new = not Path(log).is_file()
+def verify_extra(path, body, index, present, opener, key_of):
+    if index.get('format') != 'twin-horizons-extra':
+        raise SystemExit(f'{path}: an extra file without an extra index')
+    names = {p['file'] for p in body['packs']}
+    if names | {'release.thp'} != set(present):
+        raise SystemExit(f'{path}: the files differ from its signed list')
+    for p in body['packs']:
+        with opener(p['file']) as f:
+            size, digest = decrypt_stream(key_of(p['file']), f, None)
+        if (size, digest) != (p['size'], p['sha256']):
+            raise SystemExit(f'{p["file"]}: content differs from the signed list')
+    print(json.dumps({'extra': body['extra'], 'label': body.get('label', ''), 'files': body.get('files'),
+                      'packs': len(body['packs']), 'signatures': 'ok', 'decryption': 'ok'}, indent=1))
+
+
+def signed_index(private, body, fmt):
+    body_bytes = json.dumps(body, separators=(',', ':'), ensure_ascii=False).encode('utf8')
+    return json.dumps({'format': fmt, 'version': 1, 'body': base64.b64encode(body_bytes).decode('ascii'),
+                       'signature': base64.b64encode(sign(private, body_bytes)).decode('ascii')}).encode('utf8')
+
+
+def cmd_extra(a):
+    """An extra file: the files of --input in stored zips (at most 180 MiB each), each encrypted with --key, and a
+    signed index release.thp (format twin-horizons-extra) that lists every zip and every file with its SHA-256."""
+    src, out = Path(a.input), Path(a.out)
+    if not re.fullmatch(r'[a-z][a-z0-9-]{0,31}', a.id):
+        sys.exit('--id: a lower-case name (letters, digits, -), at most 32 characters')
+    key = load_key(a.key)
+    private = load_signer(a.sign, a.password)
+    rows = [{'path': p.relative_to(src).as_posix(), 'size': p.stat().st_size, 'sha256': sha_file(p)}
+            for p in sorted(src.rglob('*')) if p.is_file()]
+    if not rows:
+        sys.exit(f'{src}: no files')
+    _, groups = plan_packs(rows, None)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix='.extra-') as temp:
+        temp, packs = Path(temp), []
+        for n, group in enumerate(groups):
+            z = temp / f'pack-{n}.zip'
+            write_zip(group, src, z)
+            plain = sha_file(z)
+            name = 'x-' + plain[:16] + '.thp'
+            encrypt_file(key, z, temp / name)
+            packs.append({'file': name, 'size': z.stat().st_size, 'sha256': plain,
+                          'files': {r['path']: r['sha256'] for r in group}})
+            z.unlink()
+        body = {'extra': a.id, 'label': a.label, 'files': len(rows), 'bytes': sum(r['size'] for r in rows),
+                'built': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'), 'packs': packs}
+        index = signed_index(private, body, 'twin-horizons-extra')
+        with open(temp / 'release.thp', 'wb') as o:
+            encrypt_stream(key, io.BytesIO(index), len(index), o)
+        write_pack(temp, [p['file'] for p in packs], a.id, 0, False, out, magic=EXTRA_MAGIC)
+    print(json.dumps({'extra': a.id, 'files': len(rows), 'packs': len(packs), 'keyId': key_id(key).hex(),
+                      'bytes': out.stat().st_size, 'out': str(out)}, indent=1))
+
+
+LOG_FIELDS = ['date', 'name', 'device', 'keyIds', 'deviceCode', 'pcId']
+
+
+def device_of(device_code, pc_id):
+    """The log's player key: the phone's device hash, or for a PC-only player pc-<hash of the PC key>."""
+    if device_code:
+        return hashlib.sha256(unb64url(''.join(device_code.split())[5:])).hexdigest()[:16]
+    return 'pc-' + hashlib.sha256(parse_pc_id(pc_id)[2]).hexdigest()[:13]
+
+
+def log_activation(log, name, device, keys, device_code, pc_id=''):
+    log = Path(log)
+    if log.is_file():
+        with open(log, newline='', encoding='utf8') as f:
+            header = next(csv.reader(f), [])
+        if header and header != LOG_FIELDS:
+            # An older log (no pcId column): rewrite it once with the new header; the old file stays as .bak.
+            shutil.copyfile(log, log.with_name(log.name + '.bak'))
+            with open(log, newline='', encoding='utf8') as f:
+                rows = list(csv.DictReader(f))
+            with open(log, 'w', newline='', encoding='utf8') as f:
+                w = csv.DictWriter(f, LOG_FIELDS, extrasaction='ignore')
+                w.writeheader()
+                w.writerows(rows)
+    new = not log.is_file()
     with open(log, 'a', newline='', encoding='utf8') as f:
         w = csv.writer(f)
         if new:
-            w.writerow(['date', 'name', 'device', 'keyIds', 'deviceCode'])
+            w.writerow(LOG_FIELDS)
         w.writerow([datetime.date.today().isoformat(), name, device, ' '.join(sorted(k.hex() for k in keys)),
-                    ''.join(device_code.split())])
+                    ''.join((device_code or '').split()), ''.join((pc_id or '').split())])
+
+
+def player_code(device_code, pc_id, keys, name):
+    """THA2 for a phone only (every loader reads it); THA3 when the player has a PC id."""
+    if pc_id:
+        return activation3(device_code or None, pc_id, keys, name)
+    return activation(device_code, keys, name)[0]
 
 
 def main():
@@ -575,8 +809,11 @@ def main():
     s = sub.add_parser('encrypt'); s.add_argument('src'); s.add_argument('dst'); s.add_argument('--key', required=True)
     s = sub.add_parser('decrypt'); s.add_argument('src'); s.add_argument('dst'); s.add_argument('--keys', required=True)
     s = sub.add_parser('activate')
-    s.add_argument('--device-code', required=True); s.add_argument('--keys', required=True)
+    s.add_argument('--device-code'); s.add_argument('--pc-id'); s.add_argument('--keys', required=True)
     s.add_argument('--name', required=True); s.add_argument('--log')
+    s = sub.add_parser('extra')
+    for flag in ('--input', '--id', '--label', '--key', '--sign', '--password', '--out'):
+        s.add_argument(flag, required=True)
     s = sub.add_parser('activate-all')
     for flag in ('--keys', '--log', '--out'):
         s.add_argument(flag, required=True)
@@ -606,22 +843,27 @@ def main():
         with open(a.src, 'rb') as i, open(a.dst, 'wb') as o:
             print(decrypt_stream(key_for(keys, a.src), i, o))
     elif a.cmd == 'activate':
+        if not (a.device_code or a.pc_id):
+            sys.exit('give --device-code (phone), --pc-id (PC), or both')
         keys = load_keys(a.keys)
-        code, device = activation(a.device_code, keys, a.name)
+        code = player_code(a.device_code, a.pc_id, keys, a.name)
         if a.log:
-            log_activation(a.log, a.name, device, keys, a.device_code)
+            log_activation(a.log, a.name, device_of(a.device_code, a.pc_id), keys, a.device_code, a.pc_id)
         print(code)
+    elif a.cmd == 'extra':
+        cmd_extra(a)
     elif a.cmd == 'activate-all':
         keys = load_keys(a.keys)
         latest = {}
         with open(a.log, newline='', encoding='utf8') as f:
             for row in csv.DictReader(f):
-                if row.get('deviceCode'):
+                if row.get('deviceCode') or row.get('pcId'):
                     latest[row['device']] = row
         lines = []
         for row in latest.values():
-            code, device = activation(row['deviceCode'], keys, row['name'])
-            log_activation(a.log, row['name'], device, keys, row['deviceCode'])
+            dc, pc = row.get('deviceCode') or '', row.get('pcId') or ''
+            code = player_code(dc, pc, keys, row['name'])
+            log_activation(a.log, row['name'], device_of(dc, pc), keys, dc, pc)
             lines.append(f'{row["name"]}\t{code}')
         Path(a.out).write_text('\n'.join(lines) + '\n', encoding='utf8')
         print(json.dumps({'phones': len(lines), 'keys': len(keys), 'codes': str(Path(a.out))}))

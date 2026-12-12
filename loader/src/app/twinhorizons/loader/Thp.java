@@ -79,7 +79,7 @@ public final class Thp {
         }
     }
 
-    /** Keys (by key id hex) and the name of an activation code (THA2, docs/design.md). */
+    /** Keys (by key id hex) and the name of an activation code (THA2 or THA3, docs/design.md). */
     public static final class Ring {
         public final java.util.Map<String, byte[]> keys = new java.util.LinkedHashMap<>();
         public String name = "";
@@ -87,12 +87,25 @@ public final class Thp {
 
     /** Opens the AES part of a THA2 code with its seal (the RSA-opened 32 bytes); `raw` is the whole decoded code. */
     public static Ring ring(byte[] seal, byte[] raw) throws IOException {
+        return ring(seal, Arrays.copyOfRange(raw, 256, 268), "THA2".getBytes(java.nio.charset.StandardCharsets.US_ASCII), raw, 268);
+    }
+
+    /** Opens the key ring of a THA3 code with its ring key: nonce raw[2..14], associated data "THA3" + raw[0..headEnd]
+     *  (version, flags, nonce and every part), ciphertext raw[headEnd..]. */
+    public static Ring ring3(byte[] ringKey, byte[] raw, int headEnd) throws IOException {
+        byte[] aad = new byte[4 + headEnd];
+        System.arraycopy("THA3".getBytes(java.nio.charset.StandardCharsets.US_ASCII), 0, aad, 0, 4);
+        System.arraycopy(raw, 0, aad, 4, headEnd);
+        return ring(ringKey, Arrays.copyOfRange(raw, 2, 14), aad, raw, headEnd);
+    }
+
+    private static Ring ring(byte[] seal, byte[] nonce, byte[] aad, byte[] raw, int from) throws IOException {
         byte[] ring;
         try {
             Cipher aes = Cipher.getInstance("AES/GCM/NoPadding");
-            aes.init(Cipher.DECRYPT_MODE, new SecretKeySpec(seal, "AES"), new GCMParameterSpec(128, Arrays.copyOfRange(raw, 256, 268)));
-            aes.updateAAD("THA2".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
-            ring = aes.doFinal(raw, 268, raw.length - 268);
+            aes.init(Cipher.DECRYPT_MODE, new SecretKeySpec(seal, "AES"), new GCMParameterSpec(128, nonce));
+            aes.updateAAD(aad);
+            ring = aes.doFinal(raw, from, raw.length - from);
         } catch (GeneralSecurityException e) { throw new IOException("The activation code is damaged; copy it again", e); }
         int n = ring.length > 1 ? ring[1] & 0xff : 0;
         if (ring.length < 2 + 40 * n || ring[0] != 2 || n == 0) throw new IOException("Unknown activation code version");

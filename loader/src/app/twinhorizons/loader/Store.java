@@ -95,15 +95,25 @@ final class Store {
         } catch (GeneralSecurityException e) { throw new IOException("This phone cannot create a device key", e); }
     }
 
-    /** The keys and name inside a THA2 activation code; only this phone's device key opens it. */
+    /** The keys and name inside a THA2 or THA3 activation code; only this phone's device key opens it.
+     *  THA3: 03 | flags (1 phone part, 2 PC part) | nonce 12 | phone part 256 | PC part 143 | key ring. */
     static Thp.Ring openCode(String code) throws IOException {
         code = code.replaceAll("\\s", "");
-        if (!code.startsWith("THA2-")) throw new IOException("An activation code starts with THA2-");
+        boolean v3 = code.startsWith("THA3-");
+        if (!v3 && !code.startsWith("THA2-")) throw new IOException("An activation code starts with THA2- or THA3-");
         byte[] raw;
         try { raw = Base64.decode(code.substring(5), Base64.URL_SAFE); }
         catch (IllegalArgumentException e) { throw new IOException("The activation code is damaged; copy it again"); }
-        if (raw.length < 256 + 12 + 16 + 2) throw new IOException("The activation code is damaged; copy it again");
-        return Thp.ring(open(Arrays.copyOfRange(raw, 0, 256)), raw);
+        if (!v3) {
+            if (raw.length < 256 + 12 + 16 + 2) throw new IOException("The activation code is damaged; copy it again");
+            return Thp.ring(open(Arrays.copyOfRange(raw, 0, 256)), raw);
+        }
+        if (raw.length < 14 || raw[0] != 3) throw new IOException("The activation code is damaged; copy it again");
+        int flags = raw[1] & 0xff;
+        if ((flags & 1) == 0) throw new IOException("This activation code is for a PC only. Ask for a code for this phone.");
+        int headEnd = 14 + 256 + ((flags & 2) != 0 ? 143 : 0);
+        if (raw.length < headEnd + 16 + 2) throw new IOException("The activation code is damaged; copy it again");
+        return Thp.ring3(open(Arrays.copyOfRange(raw, 14, 270)), raw, headEnd);
     }
 
     /** Opens an activation code with the device key and keeps it for each key it carries; returns {key count, name}. */
