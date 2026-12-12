@@ -1,8 +1,8 @@
 """Twin Horizons save tool for a PC: back the phone's save up, put a stored save on the phone, wipe it.
 
-The save is one file in the game's private storage: files/gcg-server/data/state.json, with copies in
-files/gcg-server/data/backups/ (state-YYYYMMDD.json: the game's daily copies; before-*.json and broken-*.json: copies
-made by Manage saves). The tool reads and writes them with `adb shell run-as app.twinhorizons.game`, so it needs
+The save is one file in the game's private storage: files/<server folder>/data/state.json, with copies in
+files/<server folder>/data/backups/ (state-YYYYMMDD.json: the game's daily copies; before-*.json and broken-*.json:
+copies made by Manage saves). The tool finds the server folder on the phone (the game makes it at its first start). The tool reads and writes them with `adb shell run-as app.twinhorizons.game`, so it needs
 USB debugging on the phone. On the phone itself, Manage saves (on the start screen) does the same without a PC.
 
 Commands:
@@ -20,9 +20,7 @@ import argparse, hashlib, json, os, re, subprocess, sys, time
 from pathlib import Path
 
 PACKAGE = 'app.twinhorizons.game'
-DATA = 'files/gcg-server/data'          # relative to the app's private folder, where run-as starts
-SAVE = DATA + '/state.json'
-COPIES = DATA + '/backups'
+DATA_DIR = re.compile(r'files/[A-Za-z0-9._-]+/data')   # relative to the app's private folder, where run-as starts
 DAILY = re.compile(r'state-\d{8}\.json')
 SAFE_NAME = re.compile(r'[A-Za-z0-9._-]+')
 TEMP = '/data/local/tmp/th-save-in-%d-%d.json' % (os.getpid(), time.time_ns())
@@ -32,6 +30,12 @@ sha = lambda b: hashlib.sha256(b).hexdigest()
 class Phone:
     def __init__(self, adb, package, serial=None):
         self.adb, self.package, self.serial = adb, package, serial
+        self._data = None
+
+    # The save folder on the phone, found at first use (check() finds it early).
+    data = property(lambda self: self._data or self.locate())
+    save = property(lambda self: self.data + '/state.json')
+    copies_dir = property(lambda self: self.data + '/backups')
 
     def run(self, *args, binary=False):
         route = ['-s', self.serial] if self.serial else []
@@ -58,10 +62,23 @@ class Phone:
         code, out = self.app('echo ok')
         if code or 'ok' not in out:
             sys.exit('the tool cannot reach the save: %s\nUse Manage saves on the phone instead.' % out.strip())
+        self.locate()
+
+    def locate(self):
+        """Find files/<server folder>/data. One such folder: it. Several: the one that holds the save."""
+        code, out = self.app('ls -d files/*/data 2>/dev/null')
+        found = [d for d in out.split() if DATA_DIR.fullmatch(d)]
+        if len(found) > 1:
+            found = [d for d in found if self.app('test -f %s/state.json && echo yes || echo no' % d)[1].strip() == 'yes']
+        if len(found) != 1:
+            sys.exit("cannot find the game's save folder on the phone (%s). Start the game once, then try again."
+                     % (', '.join(found) or 'none found'))
+        self._data = found[0]
+        return self._data
 
     def has_save(self):
         # A failed adb call must not look like "no save": push and wipe go ahead on that answer.
-        out = self.app('test -f %s && echo yes || echo no' % SAVE)[1].strip()
+        out = self.app('test -f %s && echo yes || echo no' % self.save)[1].strip()
         if out not in ('yes', 'no'):
             sys.exit('cannot tell whether the phone has a save (raw output: %r): stopped, nothing changed' % out)
         return out == 'yes'
@@ -74,7 +91,7 @@ class Phone:
 
     def copies(self):
         # A failed listing must not look like "no copies": push and wipe delete daily copies next.
-        code, out = self.app('if [ -d %s ]; then ls %s; else echo __none; fi' % (COPIES, COPIES))
+        code, out = self.app('if [ -d %s ]; then ls %s; else echo __none; fi' % (self.copies_dir, self.copies_dir))
         if code == 0 and out.strip() == '__none':
             return []
         names = out.split()
@@ -137,7 +154,7 @@ def add_copies(phone, folder):
     stored = dict(info.get('phoneCopies') or {})
     added = 0
     for name in phone.copies():
-        copy = phone.read(COPIES + '/' + name)
+        copy = phone.read(phone.copies_dir + '/' + name)
         if sha(copy) in stored.values():
             continue
         target = name if name not in stored else '%s-%s.json' % (name[:-5], sha(copy)[:8])
@@ -162,7 +179,7 @@ def backup(phone, store, label, why=''):
         (folder / 'info.json').write_text(json.dumps(info, indent=2) + '\n', encoding='utf8')
         print('save copies only: %s, added %d copies' % (folder, add_copies(phone, folder)[0]))
         return folder
-    body = phone.read(SAVE)
+    body = phone.read(phone.save)
     if not looks_like_a_save(body):
         print('warning: the save on the phone is not a JSON object (%d bytes); it is backed up as it is' % len(body))
     same = [r for r in saves(store) if r['sha256'] == sha(body)]
@@ -186,7 +203,7 @@ def remove_daily(phone):
     names = [n for n in phone.copies() if DAILY.fullmatch(n)]
     if not names:
         return
-    code, out = phone.app(' && '.join('rm -f %s/%s' % (COPIES, n) for n in names))
+    code, out = phone.app(' && '.join('rm -f %s/%s' % (phone.copies_dir, n) for n in names))
     if code:
         sys.exit('could not remove the old daily copies on the phone: ' + out)
 
@@ -194,7 +211,7 @@ def remove_daily(phone):
 def cmd_status(a, phone):
     phone.check()
     if phone.has_save():
-        body = phone.read(SAVE)
+        body = phone.read(phone.save)
         known = [r['name'] for r in saves(a.store) if r['sha256'] == sha(body)]
         print('phone (%s): save of %d bytes, sha256 %s, %s' % (phone.model(), len(body), sha(body)[:12],
               'on the PC as ' + known[-1] if known else 'NOT on the PC yet'))
@@ -239,12 +256,12 @@ def cmd_push(a, phone):
     if code:
         sys.exit('adb push failed: ' + out + err)
     # Copy as the game, then rename: the game never sees a half-written file.
-    code, out = phone.app('mkdir -p %s && cp %s %s.pc && mv %s.pc %s' % (DATA, TEMP, SAVE, SAVE, SAVE))
+    code, out = phone.app('mkdir -p %s && cp %s %s.pc && mv %s.pc %s' % (phone.data, TEMP, phone.save, phone.save, phone.save))
     phone.run('shell', 'rm', '-f', TEMP)
     if code:
         sys.exit('could not write the save on the phone: ' + out)
     kept = 'the earlier save is in %s' % previous if previous else 'there was no earlier save on the phone'
-    if phone.read(SAVE) != body:
+    if phone.read(phone.save) != body:
         sys.exit('the save on the phone differs from %s after the copy; %s' % (source, kept))
     remove_daily(phone)
     print('on the phone now: %s (%d bytes, sha256 %s); %s. Start the game.' % (source, len(body), sha(body)[:12], kept))
@@ -254,7 +271,7 @@ def cmd_wipe(a, phone):
     phone.check()
     phone.stop()
     backup(phone, a.store, 'before-wipe', why='before wipe')
-    code, out = phone.app('rm -f %s' % SAVE)
+    code, out = phone.app('rm -f %s' % phone.save)
     if code or phone.has_save():
         sys.exit('could not remove the save on the phone: ' + out)
     remove_daily(phone)
@@ -263,10 +280,11 @@ def cmd_wipe(a, phone):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--adb', default='adb', help='path of adb (default: adb on PATH)')
+    p.add_argument('--adb', default=os.environ.get('TH_ADB') or 'adb', help='path of adb (default: TH_ADB, else adb on PATH)')
     p.add_argument('--serial', help='adb device serial, when more than one device is connected')
     p.add_argument('--package', default=PACKAGE, help=argparse.SUPPRESS)
-    p.add_argument('--store', type=Path, default=Path('saves'), help='folder of the saves on the PC (default: ./saves)')
+    p.add_argument('--store', type=Path, default=Path(os.environ.get('TH_SAVES') or 'saves'),
+                   help='folder of the saves on the PC (default: TH_SAVES, else ./saves)')
     sub = p.add_subparsers(dest='command', required=True)
     sub.add_parser('status').set_defaults(run=cmd_status)
     sub.add_parser('list').set_defaults(run=cmd_list)

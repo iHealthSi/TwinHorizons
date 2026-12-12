@@ -14,6 +14,9 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import th_save as st
 
+DATA = 'files/server/data'
+SAVE, COPIES = DATA + '/state.json', DATA + '/backups'
+
 S1, S2, S3 = b'{"players": {"a": 1}}\n', b'{"players": {"b": 2}}\n', b'{"players": {"c": 3}}\n'
 D1, D2 = b'{"players": {"d": 4}}\n', b'{"players": {"e": 5}}\n'
 B1, K1 = b'{"players": {"f": 6}}\n', b'{"players": {"g": 7}}\n'
@@ -28,6 +31,7 @@ class FakeAdb:
         self.save, self.copies, self.temp, self.store = save, dict(copies or {}), None, store
         self.calls, self.events, self.backed_up, self.serials, self.app_commands = [], [], [], [], []
         self.debuggable, self.probe_garbage, self.extra_names = True, False, []
+        self.data_dirs = None  # None: only DATA
         self.list_fails, self.read_fails, self.push_fails, self.corrupt_after_copy = False, set(), False, False
 
     # -- what the store holds -------------------------------------------------------------------
@@ -75,9 +79,9 @@ class FakeAdb:
             path = a[4]
             if path in self.read_fails:
                 return 1, b'', 'cat: error'
-            if path == st.SAVE and self.save is not None:
+            if path == SAVE and self.save is not None:
                 return 0, self.save, ''
-            if path.startswith(st.COPIES + '/') and path.rsplit('/', 1)[1] in self.copies:
+            if path.startswith(COPIES + '/') and path.rsplit('/', 1)[1] in self.copies:
                 return 0, self.copies[path.rsplit('/', 1)[1]], ''
             return 1, b'', 'cat: %s: No such file' % path
         if a[0] == 'shell' and a[1].startswith('run-as '):
@@ -92,25 +96,31 @@ class FakeAdb:
     def app(self, cmd):
         if cmd == 'echo ok':
             return 'ok\n__rc=0\n'
-        if cmd == 'test -f %s && echo yes || echo no' % st.SAVE:
+        if cmd == 'ls -d files/*/data 2>/dev/null':
+            dirs = [DATA] if self.data_dirs is None else self.data_dirs
+            return '\n'.join(dirs) + '\n__rc=%d\n' % (0 if dirs else 1)
+        m = re.fullmatch(r'test -f (files/[^/]+/data)/state\.json && echo yes \|\| echo no', cmd)
+        if m and m.group(1) != DATA:
+            return 'no\n__rc=0\n'
+        if cmd == 'test -f %s && echo yes || echo no' % SAVE:
             if self.probe_garbage:
                 return 'run-as: Could not set capabilities\n__rc=0\n'
             return ('yes' if self.save is not None else 'no') + '\n__rc=0\n'
-        if cmd == 'if [ -d %s ]; then ls %s; else echo __none; fi' % (st.COPIES, st.COPIES):
+        if cmd == 'if [ -d %s ]; then ls %s; else echo __none; fi' % (COPIES, COPIES):
             if self.list_fails:
                 return 'ls: error\n__rc=1\n'
             names = sorted(self.copies) + self.extra_names
             return ('\n'.join(names) if names else '__none') + '\n__rc=0\n'
-        if cmd == 'mkdir -p %s && cp %s %s.pc && mv %s.pc %s' % (st.DATA, st.TEMP, st.SAVE, st.SAVE, st.SAVE):
+        if cmd == 'mkdir -p %s && cp %s %s.pc && mv %s.pc %s' % (DATA, st.TEMP, SAVE, SAVE, SAVE):
             self.change('copy-save')
             self.save = (self.temp + b'x') if self.corrupt_after_copy else self.temp
             return '__rc=0\n'
-        if cmd == 'rm -f %s' % st.SAVE:
+        if cmd == 'rm -f %s' % SAVE:
             self.change('remove-save')
             self.save = None
             return '__rc=0\n'
         parts = cmd.split(' && ')
-        if all(re.fullmatch(r'rm -f %s/(state-\d{8}\.json)' % re.escape(st.COPIES), p) for p in parts):
+        if all(re.fullmatch(r'rm -f %s/(state-\d{8}\.json)' % re.escape(COPIES), p) for p in parts):
             self.change('remove-daily')
             for p in parts:
                 self.copies.pop(p.rsplit('/', 1)[1], None)
@@ -298,7 +308,7 @@ def test_before_and_broken_copies_survive():
             out, err, msg = run(adb, store, *argv)
             assert msg is None, (argv, msg)
             assert adb.copies == {BEFORE: B1, BROKEN: K1}, (argv, adb.copies)
-            removing = [c for c in adb.app_commands if c.startswith('rm -f ' + st.COPIES)]
+            removing = [c for c in adb.app_commands if c.startswith('rm -f ' + COPIES)]
             assert len(removing) == 1 and BEFORE not in removing[0] and BROKEN not in removing[0], removing
             assert all(DAY in removing[0] for DAY in (DAY1, DAY2))
             assert not any('rm -rf' in c for c in adb.app_commands)
@@ -315,7 +325,7 @@ def test_daily_copies_are_removed_after_push():
         out, err, msg = run(adb, store, 'push', str(f))
         assert msg is None and adb.save == S2 and adb.copies == {}, (msg, adb.copies)
         assert adb.backed_up[:2] == [True, True] and kept_copies(store) == sorted([D1, D2])
-        assert 'rm -f %s/%s && rm -f %s/%s' % (st.COPIES, DAY1, st.COPIES, DAY2) in adb.app_commands
+        assert 'rm -f %s/%s && rm -f %s/%s' % (COPIES, DAY1, COPIES, DAY2) in adb.app_commands
     return 'the daily copies are on the PC, then removed from the phone, after a push'
 
 
@@ -353,13 +363,13 @@ def test_failed_read_is_not_no_save():
             assert adb.changed() == [] and adb.save == S1 and adb.copies == {DAY1: D1}
             # 3. reading the save fails
             adb = FakeAdb(S1, {DAY1: D1})
-            adb.read_fails = {st.SAVE}
+            adb.read_fails = {SAVE}
             out, err, msg = run(adb, store, *command)
             assert msg and 'cannot read' in msg, (command, msg)
             assert adb.changed() == [] and adb.save == S1
             # 4. reading one copy fails
             adb = FakeAdb(S1, {DAY1: D1})
-            adb.read_fails = {st.COPIES + '/' + DAY1}
+            adb.read_fails = {COPIES + '/' + DAY1}
             out, err, msg = run(adb, store, *command)
             assert msg and 'cannot read' in msg, (command, msg)
             assert adb.changed() == [] and adb.copies == {DAY1: D1}
@@ -400,6 +410,28 @@ def test_package_name_and_debuggable():
         out, err, msg = run(adb, store, 'wipe')
         assert msg and 'not debuggable' in msg and adb.changed() == [] and adb.save == S1
     return '--package with shell characters is refused before any adb call; a release build stops before a change'
+
+
+def test_save_folder_is_found_on_the_phone():
+    with tempfile.TemporaryDirectory() as tmp:
+        store = Path(tmp) / 'saves'
+        # no server folder yet (the game never started): every command stops before a change
+        for argv in (('status',), ('backup',), ('wipe',)):
+            adb = FakeAdb(S1)
+            adb.data_dirs = []
+            out, err, msg = run(adb, store, *argv)
+            assert msg and 'Start the game once' in msg and adb.changed() == [], (argv, msg)
+        # two server folders: the one that holds the save
+        adb = FakeAdb(S1, {DAY1: D1})
+        adb.data_dirs = ['files/other/data', DATA]
+        out, err, msg = run(adb, store, 'backup')
+        assert msg is None and stored(store) and kept_copies(store) == [D1], (msg, out)
+        # a listed name with shell characters is never used
+        adb = FakeAdb(S1)
+        adb.data_dirs = ['files/x;reboot/data']
+        out, err, msg = run(adb, store, 'wipe')
+        assert msg and 'Start the game once' in msg and adb.changed() == []
+    return 'the save folder is found on the phone; none or an unsafe name stops before a change; of two, the one with the save'
 
 
 def test_add_copies_keeps_both_versions():
