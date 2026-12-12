@@ -9,3 +9,10 @@ out/
 loader-*/
 thp-test-*/
 __pycache__/
+
+# PC tools: build outputs, caches, local settings, your saves and game folder
+build/
+work/
+saves/
+game/
+toolset.local.json

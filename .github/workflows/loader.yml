@@ -56,3 +56,9 @@ jobs:
 
       - name: Save tool tests
         run: python tools/test_th_save.py
+
+      - name: Unpack tool tests (PC id, activation codes with a PC part, extra files)
+        run: python tools/test_th_unpack.py
+
+      - name: Save manager tests
+        run: python pc/save-manager/test_save_gui.py

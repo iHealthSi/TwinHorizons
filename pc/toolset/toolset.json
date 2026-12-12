@@ -1,0 +1,17 @@
+// Tool list of TwinHorizons-Toolset.exe (pc\toolset\README.md): one tab per tool. The app starts the tool and shows
+// the tool's own UI. "url": the tool has its own page; the tab shows it once it answers (start it without opening the
+// browser). No "url": a console tool; the tab shows its output, and "args" is an editable command line.
+// Paths are relative to the repository folder. Placeholders: {root} repository folder, {python} Python 3.10+,
+// {env:NAME}. "game": the game folder every tool gets as TH_GAME; set it in toolset.local.json (Tools > Edit
+// toolset.local.json), which may also set "python" (a python.exe), "env" (for every tool) and add your own tools.
+// Tools > Reload picks up an edit.
+{
+  "tools": [
+    { "title": "Save manager", "exe": "pc\\save-manager\\save-manager.cmd", "args": "--no-open", "url": "http://127.0.0.1:8765" },
+    { "title": "Story editor", "exe": "pc\\story-editor\\story-editor.cmd", "args": "--no-open", "url": "http://127.0.0.1:4310" },
+    { "title": "Unpack", "exe": "{python}", "args": "tools\\th_unpack.py info <game files>",
+      "note": "id | info <files> | unpack <files> --code <code> --out <game folder> | check --game <game folder>" },
+    { "title": "Save tool", "exe": "{python}", "args": "tools\\th_save.py status",
+      "note": "status | list | backup --label X | push <save> | wipe   (phone over USB debugging)" }
+  ]
+}

@@ -52,12 +52,33 @@ The start screen of the game has a **Manage saves** button. It offers the follow
 
 If the game cannot read the save at the start, it offers **New save** or **Save manager**. **New save** starts the game with a new clean save.
 
+## PC tools (no phone needed)
+
+The PC tools are a save manager, a story editor and a toolset window that holds them all. They work
+from your own copy of the game files on a Windows PC. You need Python 3.10 or newer and the `cryptography` package
+(`pip install cryptography`).
+
+1. **PC id**: run `python tools/th_unpack.py id`, choose a password, and send the PC id it prints to the publisher with
+   your name. You get an activation code back that also works on a PC with that password. Keep the password: a lost
+   password means a new PC id and a new code.
+2. **Unpack**: `python tools/th_unpack.py unpack <your game files> --code <your activation code> --out <game folder>`.
+   Give the full game file; later, give each update file. Extra files for the PC tools go in the same command.
+   `python tools/th_unpack.py check --game <game folder>` checks the folder later.
+3. **Start**: build the toolset with `pc\toolset\build.cmd`, start `pc\toolset\out\TwinHorizons-Toolset.exe`, set your
+   game folder under **Tools > Edit toolset.local.json**. Or start a tool on its own: each folder in `pc/` has a
+   launcher (`.cmd`) and a README; every tool takes `--game <game folder>`.
+
+The story editor's characters need the Live2D Cubism Core, which we may not ship: the editor tells
+you where to download it and where to put it.
+
 ## Repository content
 
 Only the publisher's own code. No game files, copyrighted material or assets.
 
 - `loader/`: the Twin Horizons Loader app. Build: `python loader/build.py --help` (Android build-tools, `android.jar` 34+, a JDK 17+).
-- `tools/`: the publisher's tools, and a save tool for a PC: `python tools/th_save.py --help` (adb and USB debugging;
-  back up, restore or wipe the save). Test: `python tools/test_th_save.py`.
+- `tools/`: the publisher's tools, the PC unpack tool (`th_unpack.py`) and a save tool for a PC:
+  `python tools/th_save.py --help` (adb and USB debugging; back up, restore or wipe the save).
+  Tests: `python tools/test_th_save.py`, `python tools/test_th_unpack.py`.
+- `pc/`: the PC tools (`save-manager/`, `story-editor/`, `toolset/`), each with its README and tests.
 
 Licence: see [LICENSE](LICENSE).
