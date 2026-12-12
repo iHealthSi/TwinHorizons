@@ -1,0 +1,58 @@
+# Builds the loader with a throwaway signing key and runs the tool tests. No secrets; the built APK is not kept.
+name: loader
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BUILD_TOOLS: 35.0.0
+      PLATFORM: android-35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Python packages
+        run: python -m pip install --disable-pip-version-check cryptography
+
+      - name: Android build-tools and platform
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;$BUILD_TOOLS" "platforms;$PLATFORM" > /dev/null
+
+      - name: Throwaway signing key
+        run: |
+          keytool -genkeypair -storetype PKCS12 -keystore "$RUNNER_TEMP/ci.p12" -alias loader \
+            -storepass ci-only -keypass ci-only -keyalg RSA -keysize 2048 -validity 1 -dname "CN=CI build"
+          echo ci-only > "$RUNNER_TEMP/ci-pass.txt"
+
+      - name: Loader build
+        run: >
+          python loader/build.py
+          --build-tools "$ANDROID_HOME/build-tools/$BUILD_TOOLS"
+          --android-jar "$ANDROID_HOME/platforms/$PLATFORM/android.jar"
+          --java-home "$JAVA_HOME"
+          --keystore "$RUNNER_TEMP/ci.p12" --ks-pass-file "$RUNNER_TEMP/ci-pass.txt"
+          --out "$RUNNER_TEMP/loader-ci.apk"
+
+      - name: Format tests
+        run: python tools/test_format.py --java-home "$JAVA_HOME"
+
+      - name: Save tool tests
+        run: python tools/test_th_save.py
