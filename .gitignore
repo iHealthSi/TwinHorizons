@@ -1,0 +1,11 @@
+# Build outputs and secrets never go into this repository.
+*.apk
+*.idsig
+*.thp
+*.key
+*.p12
+keys/
+out/
+loader-*/
+thp-test-*/
+__pycache__/
