@@ -9,7 +9,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.*;
 
 /**
- * The THR1 release file (docs/design.md, "Release file"): one file that carries release.thp and the .thp files of a
+ * The THR1 release file: one file that carries release.thp and the .thp files of a
  * full release or of an update. The loader unpacks it into its own storage. Plain Java: also runs on a PC for the
  * format tests.
  */
@@ -17,6 +17,8 @@ public final class ReleaseFile {
     public static final String INDEX = "release.thp";
     private static final byte[] MAGIC = {'T', 'H', 'R', '1'};
     private static final int MAX_ENTRIES = 10000;
+    /** 64 GiB: far above any file of a release, and 10000 such sizes still add up far below Long.MAX_VALUE. */
+    public static final long MAX_SIZE = 1L << 36;
 
     public static final class Entry {
         public final String name;
@@ -54,7 +56,7 @@ public final class ReleaseFile {
                 long size = d.readLong();
                 byte[] sha = new byte[32];
                 d.readFully(sha);
-                if (!validName(name) || !seen.add(name) || size < 0) throw damaged();
+                if (!validName(name) || !seen.add(name) || size < 0 || size > MAX_SIZE) throw damaged();
                 entries.add(new Entry(name, size, sha));
             }
             return new ReleaseFile(release, sequence, kind == 1, Collections.unmodifiableList(entries));
@@ -70,21 +72,33 @@ public final class ReleaseFile {
 
     public long totalSize() {
         long n = 0;
-        for (Entry e : entries) n += e.size;
+        for (Entry e : entries) n = Math.addExact(n, e.size);
         return n;
     }
 
-    private boolean keeps(Entry e, File dir, int current) {
+    /**
+     * release.thp: an older release file never replaces a newer index. Another file is kept when the one in `dir` has
+     * the same size and, with `check`, the same SHA-256: a damaged file of the right size is written again.
+     */
+    private boolean keeps(Entry e, File dir, int current, boolean check) throws IOException {
+        if (e.name.equals(INDEX)) return sequence < current;
         File target = new File(dir, e.name);
-        // release.thp: an older release file never replaces a newer index. Other names carry their content hash.
-        return e.name.equals(INDEX) ? sequence < current : target.isFile() && target.length() == e.size;
+        if (!target.isFile() || target.length() != e.size) return false;
+        return !check || Arrays.equals(shaOf(dir, target), e.sha256);
     }
 
-    /** Bytes that unpack() writes into `dir`. */
-    public long bytesNeeded(File dir, int current) {
+    /** Bytes that unpack() writes into `dir` (a kept file of the right size counts as kept; unpack checks its hash). */
+    public long bytesNeeded(File dir, int current) throws IOException {
         long n = 0;
-        for (Entry e : entries) if (!keeps(e, dir, current)) n += e.size;
+        for (Entry e : entries) if (!keeps(e, dir, current, false)) n = Math.addExact(n, e.size);
         return n;
+    }
+
+    /** Checks the new release.thp (still name.part) before it replaces the old one; throws to keep the old one. */
+    public interface IndexCheck { void check(File part) throws IOException; }
+
+    public List<String> unpack(InputStream in, File dir, int current, Thp.Progress progress) throws IOException {
+        return unpack(in, dir, current, progress, null);
     }
 
     /**
@@ -93,7 +107,7 @@ public final class ReleaseFile {
      * every other file arrived whole, and only when this file's sequence is not lower than `current`. Returns the
      * names written.
      */
-    public List<String> unpack(InputStream in, File dir, int current, Thp.Progress progress) throws IOException {
+    public List<String> unpack(InputStream in, File dir, int current, Thp.Progress progress, IndexCheck check) throws IOException {
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("Cannot create " + dir);
         File[] stale = dir.listFiles((x, n) -> n.endsWith(".part"));
         if (stale != null) for (File f : stale) f.delete();
@@ -105,7 +119,7 @@ public final class ReleaseFile {
         File index = null;
         try {
             for (Entry e : entries) {
-                if (keeps(e, dir, current)) {
+                if (keeps(e, dir, current, true)) {
                     skipFully(in, e.size);
                     done += e.size;
                     if (progress != null) progress.bytes(done, total);
@@ -128,11 +142,14 @@ public final class ReleaseFile {
                 }
                 if (!Arrays.equals(sha.digest(), e.sha256)) throw new IOException("The release file is damaged (" + e.name + "); download it again");
                 if (e.name.equals(INDEX)) { index = part; continue; }
-                Files.move(part.toPath(), new File(dir, e.name).toPath(), StandardCopyOption.ATOMIC_MOVE);
+                File target = new File(dir, e.name);
+                Files.move(part.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE);
+                record(dir, target, e.sha256);
                 written.add(e.name);
             }
             if (in.read() != -1) throw new IOException("The release file is damaged (extra bytes); download it again");
             if (index != null) {
+                if (check != null) check.check(index);
                 Files.move(index.toPath(), new File(dir, INDEX).toPath(), StandardCopyOption.ATOMIC_MOVE);
                 written.add(INDEX);
                 index = null;
@@ -142,6 +159,66 @@ public final class ReleaseFile {
             File[] left = dir.listFiles((x, n) -> n.endsWith(".part"));
             if (left != null) for (File f : left) f.delete();
         }
+    }
+
+    // ---------- SHA-256 of the files already unpacked ----------
+    // One line per file in a file next to `dir` (out of reach of release file names): name size time sha256. A file
+    // whose size and time still match its line is not hashed again.
+
+    private Map<String, String> records;
+    private File recordsDir;
+
+    private static File recordsFile(File dir) {
+        File abs = dir.getAbsoluteFile();
+        return new File(abs.getParentFile(), abs.getName() + ".verified");
+    }
+
+    private Map<String, String> records(File dir) {
+        if (records != null && dir.equals(recordsDir)) return records;
+        records = new HashMap<>();
+        recordsDir = dir;
+        File f = recordsFile(dir);
+        if (f.isFile()) {
+            try (BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
+                for (String line; (line = r.readLine()) != null; ) {
+                    int sp = line.indexOf(' ');
+                    if (sp > 0) records.put(line.substring(0, sp), line.substring(sp + 1));
+                }
+            } catch (IOException ignored) { records.clear(); }
+        }
+        return records;
+    }
+
+    private static String stamp(File f) { return f.length() + " " + f.lastModified() + " "; }
+
+    private byte[] shaOf(File dir, File f) throws IOException {
+        String line = records(dir).get(f.getName()), stamp = stamp(f);
+        if (line != null && line.startsWith(stamp) && line.length() == stamp.length() + 64) return unhex(line.substring(stamp.length()));
+        MessageDigest sha;
+        try { sha = MessageDigest.getInstance("SHA-256"); } catch (NoSuchAlgorithmException e) { throw new IOException(e); }
+        byte[] buf = new byte[1 << 20];
+        try (InputStream in = new FileInputStream(f)) {
+            for (int n; (n = in.read(buf)) > 0; ) sha.update(buf, 0, n);
+        }
+        byte[] digest = sha.digest();
+        record(dir, f, digest);
+        return digest;
+    }
+
+    private void record(File dir, File f, byte[] sha) throws IOException {
+        records(dir).put(f.getName(), stamp(f) + Thp.hex(sha));
+        File out = recordsFile(dir), tmp = new File(out.getPath() + ".tmp");
+        try (Writer w = new OutputStreamWriter(new FileOutputStream(tmp), StandardCharsets.UTF_8)) {
+            for (Map.Entry<String, String> e : records.entrySet())
+                if (new File(dir, e.getKey()).isFile()) w.write(e.getKey() + " " + e.getValue() + "\n");
+        }
+        Files.move(tmp.toPath(), out.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    private static byte[] unhex(String s) {
+        byte[] b = new byte[s.length() / 2];
+        for (int i = 0; i < b.length; i++) b[i] = (byte) Integer.parseInt(s.substring(2 * i, 2 * i + 2), 16);
+        return b;
     }
 
     private static void skipFully(InputStream in, long n) throws IOException {

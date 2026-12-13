@@ -26,12 +26,12 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- A downloaded game file (.thpack has no MIME type of its own) tapped in Files or a browser opens here;
-                 the loader checks the file and says so when it is not a game file. -->
+            <!-- A downloaded game file (.thpack has no MIME type of its own) tapped in Files or a browser's downloads
+                 opens here; the loader asks before it unpacks and says so when it is not a game file. Not BROWSABLE:
+                 a web page cannot send a file here. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="content" />
                 <data android:mimeType="application/octet-stream" />
             </intent-filter>

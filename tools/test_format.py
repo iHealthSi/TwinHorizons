@@ -28,6 +28,14 @@ public class Drive { public static void main(String[] a) throws Exception {
     } catch (IOException e) { System.out.println("REFUSED " + e.getMessage()); }
     return;
   }
+  if (a[0].equals("refuse-index")) { // the loader's check of a new release.thp says no: the old one stays
+    try (InputStream in = new BufferedInputStream(new FileInputStream(a[1]))) {
+      app.twinhorizons.loader.ReleaseFile f = app.twinhorizons.loader.ReleaseFile.read(in);
+      f.unpack(in, new File(a[2]), 0, null, part -> { throw new IOException("not signed"); });
+      System.out.println("TAKEN");
+    } catch (IOException e) { System.out.println("REFUSED " + e.getMessage()); }
+    return;
+  }
   if (a[0].equals("ring")) {
     PrivateKey priv = KeyFactory.getInstance("RSA").generatePrivate(new PKCS8EncodedKeySpec(Files.readAllBytes(Paths.get(a[1]))));
     String code = new String(Files.readAllBytes(Paths.get(a[2]))).trim();
@@ -156,6 +164,23 @@ def release_file_checks(t, jdk, classes):
     yield got == 't-2 2 false 0' and (t / 'u1' / 'release.thp').read_bytes() == b'newer', 'an older release file keeps the newer release.thp'
     got = unpack(t / 'update.thpack', t / 'u2', 0)
     yield got == 't-2 2 true 3500 c.thp,release.thp' and same(t / 'u2', ['c.thp', 'release.thp']), 'update file unpacks its files only: ' + got
+    a = t / 'u1' / 'a.thp'
+    damaged = bytearray(a.read_bytes())
+    damaged[7] ^= 1
+    a.write_bytes(bytes(damaged))
+    later = a.stat().st_mtime + 5
+    os.utime(a, (later, later))
+    got = unpack(t / 'full.thpack', t / 'u1', 2)
+    yield got == f't-2 2 false 500 a.thp,release.thp' and a.read_bytes() == content['a.thp'] and (t / 'u1.verified').is_file(), \
+        'a damaged file of the right size is written again (its SHA-256 is checked): ' + got
+    before = (t / 'u1' / 'release.thp').read_bytes()
+    (t / 'u1' / 'release.thp').write_bytes(b'old index')
+    got = subprocess.run([jdk / 'java', '-cp', classes, 'Drive', 'refuse-index', t / 'full.thpack', t / 'u1'],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    names = sorted(p.name for p in (t / 'u1').iterdir())
+    yield got == 'REFUSED not signed' and (t / 'u1' / 'release.thp').read_bytes() == b'old index' \
+        and not any(n.endswith('.part') for n in names), 'a new release.thp that fails the check leaves the old one: ' + got
+    (t / 'u1' / 'release.thp').write_bytes(before)
     try:
         info = th_pack.read_pack(t / 'full.thpack')
         ok = info['sequence'] == 2 and not info['update'] and sorted(info['entries']) == sorted(content)
@@ -166,7 +191,10 @@ def release_file_checks(t, jdk, classes):
     flip[len(full) - 600] ^= 1
     bad_name = bytearray(th_pack.PACK_MAGIC + th_pack.struct.pack('>IBH', 1, 0, 3) + b't-1' + th_pack.struct.pack('>I', 1)
                          + th_pack.struct.pack('>H', 8) + b'../x.thp' + th_pack.struct.pack('>Q', 1) + hashlib.sha256(b'x').digest() + b'x')
-    bad = {'flip': bytes(flip), 'cut': full[:-10], 'extra': full + b'\0', 'path-name': bytes(bad_name), 'not-thr1': rnd.randbytes(5000)}
+    huge = bytes(th_pack.PACK_MAGIC + th_pack.struct.pack('>IBH', 1, 0, 3) + b't-1' + th_pack.struct.pack('>I', 2)
+                 + th_pack.struct.pack('>H', 5) + b'a.thp' + th_pack.struct.pack('>Q', 1 << 62) + bytes(32)
+                 + th_pack.struct.pack('>H', 5) + b'b.thp' + th_pack.struct.pack('>Q', 1 << 62) + bytes(32) + b'x')
+    bad = {'flip': bytes(flip), 'huge-size': huge, 'cut': full[:-10], 'extra': full + b'\0', 'path-name': bytes(bad_name), 'not-thr1': rnd.randbytes(5000)}
     for name, data in bad.items():
         path = t / f'bad-{name}.thpack'
         path.write_bytes(data)

@@ -97,12 +97,17 @@ public final class MainActivity extends Activity {
         openFrom(intent);
     }
 
-    /** A game file tapped in Files or in a browser's downloads opens here. */
+    /** A game file tapped in Files or in a browser's downloads opens here. The loader asks first: any app can send a
+     *  file this way. */
     private void openFrom(Intent intent) {
         if (intent != null && Intent.ACTION_VIEW.equals(intent.getAction()) && intent.getData() != null) {
             Uri uri = intent.getData();
             intent.setAction(Intent.ACTION_MAIN);
-            unpack(Collections.singletonList(uri));
+            if (busy) return;
+            new AlertDialog.Builder(this).setTitle("Unpack this game file?")
+                    .setMessage(displayName(uri))
+                    .setPositiveButton("Unpack", (d, w) -> unpack(Collections.singletonList(uri)))
+                    .setNegativeButton("Cancel", null).show();
         }
     }
 
@@ -120,7 +125,7 @@ public final class MainActivity extends Activity {
     // ---------- state ----------
 
     private void refresh() {
-        if (busy) return;
+        if (busy || worker.isShutdown()) return;
         worker.submit(() -> {
             State s = compute();
             runOnUiThread(() -> { if (!busy) { state = s; render(); } });
@@ -188,6 +193,7 @@ public final class MainActivity extends Activity {
     // ---------- pages ----------
 
     private void render() {
+        if (isDestroyed() || worker.isShutdown()) return; // a late callback after Back: no views, no new work
         Page p = pageFor(state);
         boolean[] done = {state.activated && !state.needsKey, state.filesReady(), state.filesReady() && state.gameReady()};
         int current = p.ordinal();
@@ -662,5 +668,6 @@ public final class MainActivity extends Activity {
 
     private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
 
-    @Override protected void onDestroy() { if (!busy) worker.shutdownNow(); super.onDestroy(); }
+    // A running unpack or install goes on to its end (a cut unpack leaves half-written files); then the worker stops.
+    @Override protected void onDestroy() { if (busy) worker.shutdown(); else worker.shutdownNow(); super.onDestroy(); }
 }

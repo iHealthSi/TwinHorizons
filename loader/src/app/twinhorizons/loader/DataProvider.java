@@ -8,13 +8,23 @@ import android.os.*;
 import java.io.*;
 import java.security.MessageDigest;
 import java.util.List;
+import java.util.concurrent.*;
 
 /**
- * What the game reads from the loader (docs/design.md, "Loader and game"): the activation status, the signed game
+ * What the game reads from the loader: the activation status, the signed game
  * manifest and the decrypted packs. Files go only to the game package with the signing certificate the signed
  * release names.
  */
 public final class DataProvider extends ContentProvider {
+    /** Stream writers. Not a fixed-size pool: each writer blocks until the game reads its pipe, so a game that opens
+     *  more streams than a fixed pool has threads, and reads the last one first, would wait forever. Idle threads
+     *  are reused and end after a minute. */
+    private static final ExecutorService STREAMS = Executors.newCachedThreadPool(r -> {
+        Thread t = new Thread(r, "pack-stream");
+        t.setDaemon(true);
+        return t;
+    });
+
     @Override public boolean onCreate() { return true; }
 
     @Override public Bundle call(String method, String arg, Bundle extras) {
@@ -99,18 +109,18 @@ public final class DataProvider extends ContentProvider {
     private interface Body { void write(OutputStream out) throws IOException; }
 
     private static void writer(ParcelFileDescriptor end, Body body) {
-        new Thread(() -> {
+        STREAMS.execute(() -> {
             // Success closes the pipe normally; a failure closes it with an error, so the game sees a failed read
-            // and never a short file that looks complete.
-            OutputStream out = new BufferedOutputStream(new FileOutputStream(end.getFileDescriptor()), 1 << 20);
+            // and never a short file that looks complete. The stream borrows the descriptor: `end` owns and closes it.
+            OutputStream out = new BufferedOutputStream(new FileOutputStream(end.getFileDescriptor()), 128 << 10);
             try {
                 body.write(out);
                 out.flush();
                 end.close();
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 try { end.closeWithError(e.getMessage() == null ? "read failed" : e.getMessage()); } catch (IOException ignored) { }
             }
-        }, "pack-stream").start();
+        });
     }
 
     @Override public Cursor query(Uri u, String[] p, String s, String[] a, String o) { return null; }

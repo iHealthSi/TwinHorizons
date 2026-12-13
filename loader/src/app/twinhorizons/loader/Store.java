@@ -18,11 +18,12 @@ import org.json.*;
 
 /** Release files, activation and release state of the loader. */
 final class Store {
-    private static final String PREFS = "loader", ALIAS = "th-device";
+    private static final String PREFS = "loader", ALIAS = "th-device", CHECKED = "checkedSequence";
     private static final long RESERVE = 256L << 20;
     private static final Map<String, byte[]> KEYS = new HashMap<>();
     private static Release cached;
     private static long cachedStamp;
+    private static volatile PublicKey publisherKey;
     private Store() {}
 
     static SharedPreferences prefs(Context c) { return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE); }
@@ -45,7 +46,7 @@ final class Store {
     static InputStream open(Context c, String name) throws IOException {
         File f = new File(dir(c), name);
         if (!ReleaseFile.validName(name) || !f.isFile()) throw new IOException("Missing file: " + name + ". Open the game file that has it.");
-        return new BufferedInputStream(new FileInputStream(f), 1 << 20);
+        return new BufferedInputStream(new FileInputStream(f), 128 << 10);
     }
 
     /** Unpacks one release file (.thpack) the player picked; returns a line for the screen. */
@@ -58,17 +59,39 @@ final class Store {
             ReleaseFile f = ReleaseFile.read(in);
             File dir = dir(c);
             if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("Cannot create the loader's release folder");
-            int current = prefs(c).getInt("sequence", 0);
+            int current = checkedSequence(c);
             long need = f.bytesNeeded(dir, current), free = dir.getUsableSpace();
-            if (need + RESERVE > free) throw new IOException(String.format(Locale.US,
+            if (Math.addExact(need, RESERVE) > free) throw new IOException(String.format(Locale.US,
                     "Not enough free space: unpacking needs %.1f GB, the phone has %.1f GB free", need / 1e9, free / 1e9));
-            List<String> written = f.unpack(in, dir, current, progress);
-            if (written.contains(ReleaseFile.INDEX)) prefs(c).edit().putInt("sequence", f.sequence).apply();
+            List<String> written = f.unpack(in, dir, current, progress, part -> checkIndex(c, part, current));
             synchronized (Store.class) { cached = null; }
+            if (written.contains(ReleaseFile.INDEX)) checkedSequence(c); // records the new sequence once it is checked
             int packs = written.size() - (written.contains(ReleaseFile.INDEX) ? 1 : 0);
             return (f.update ? "Update " : "Version ") + f.release + " unpacked (" + packs + (packs == 1 ? " new file)." : " new files).")
                     + (f.sequence < current ? " A newer version is already unpacked; it stays." : "");
         }
+    }
+
+    /**
+     * The sequence of the release this phone last checked against the publisher signature. The sequence in a release
+     * file's header is not signed, so it never counts on its own: a file that only claims a high sequence cannot
+     * stop real updates. A release.thp this phone cannot check yet (no content key) keeps the last checked value.
+     */
+    static int checkedSequence(Context c) {
+        try { return release(c).sequence; } // release() records it
+        catch (IOException | RuntimeException e) { return prefs(c).getInt(CHECKED, 0); }
+    }
+
+    /**
+     * A new release.thp replaces the old one only when it is signed by the publisher and not older than the release
+     * already checked. Without its content key (a new activation is due) it cannot be checked yet: it is taken, and its
+     * sequence counts only once it is checked.
+     */
+    private static void checkIndex(Context c, File part, int current) throws IOException {
+        Release r;
+        try { r = read(c, part); }
+        catch (NeedsActivation e) { return; }
+        if (r.sequence < current) throw new IOException("This game file holds an older version than the one already unpacked; the newer one stays");
     }
 
     /** Deletes unpacked .thp files that the current signed release no longer lists. */
@@ -201,6 +224,14 @@ final class Store {
         if (!index.isFile()) throw new IOException("No game files yet: open the game file (.thpack)");
         long stamp = index.lastModified() * 31 + index.length();
         synchronized (Store.class) { if (cached != null && cachedStamp == stamp) return cached; }
+        Release r = read(c, index);
+        if (prefs(c).getInt(CHECKED, -1) != r.sequence) prefs(c).edit().putInt(CHECKED, r.sequence).remove("sequence").apply();
+        synchronized (Store.class) { cached = r; cachedStamp = stamp; }
+        return r;
+    }
+
+    /** A release index file, decrypted and checked against the publisher signature. */
+    private static Release read(Context c, File index) throws IOException {
         ByteArrayOutputStream plain = new ByteArrayOutputStream();
         String keyId;
         try (InputStream in = new BufferedInputStream(new FileInputStream(index))) {
@@ -215,17 +246,26 @@ final class Store {
             verify(c, body, Base64.decode(outer.getString("signature"), Base64.DEFAULT));
             Release r = new Release(new JSONObject(new String(body, StandardCharsets.UTF_8)), keyId);
             verify(c, r.manifestBytes, r.manifestSignature);
-            synchronized (Store.class) { cached = r; cachedStamp = stamp; }
             return r;
         } catch (JSONException e) { throw new IOException("The release index is damaged", e); }
     }
 
-    static void verify(Context c, byte[] data, byte[] signature) throws IOException {
+    /** The publisher's public key from the APK, read once. */
+    private static PublicKey publisherKey(Context c) throws IOException, GeneralSecurityException {
+        PublicKey k = publisherKey;
+        if (k != null) return k;
+        ByteArrayOutputStream der = new ByteArrayOutputStream();
         try (InputStream in = c.getResources().openRawResource(R.raw.publisher)) {
-            byte[] der = Thp.readFully(in, in.available());
-            PublicKey key = KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(der));
+            byte[] b = new byte[4096];
+            for (int n; (n = in.read(b)) > 0; ) der.write(b, 0, n);
+        }
+        return publisherKey = KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(der.toByteArray()));
+    }
+
+    static void verify(Context c, byte[] data, byte[] signature) throws IOException {
+        try {
             Signature s = Signature.getInstance("SHA256withRSA");
-            s.initVerify(key);
+            s.initVerify(publisherKey(c));
             s.update(data);
             if (!s.verify(signature)) throw new IOException("The release is not signed by the Twin Horizons publisher");
         } catch (GeneralSecurityException e) { throw new IOException("Cannot check the release signature", e); }

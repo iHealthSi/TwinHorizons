@@ -8,7 +8,7 @@ import javax.crypto.Mac;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
-/** The THP1 encrypted file format (docs/design.md). Plain Java: also runs on a PC for the format tests. */
+/** The THP1 encrypted file format. Plain Java: also runs on a PC for the format tests. */
 public final class Thp {
     public static final int HEADER = 48;
     private static final byte[] MAGIC = {'T', 'H', 'P', '1'};
@@ -52,24 +52,27 @@ public final class Thp {
             for (int i = 40; i < 48; i++) if (head[i] != 0) throw new IOException("Unsupported file version");
             long size = plainSize(head);
             if (size < 0) throw new IOException("Invalid file size");
-            int chunk = 1 << 20;
+            int chunk = 1 << 20, cap = (int) Math.min(chunk, size);
             long count = Math.max(1, (size + chunk - 1) / chunk), left = size;
+            // Reused for every chunk. `plain` has room for the tag too: Android's GCM wants output room for the whole
+            // input even when it decrypts.
+            byte[] block = new byte[cap + 16], plain = new byte[cap + 16];
             SecretKeySpec aesKey = new SecretKeySpec(fileKey(key, Arrays.copyOfRange(head, 16, 32)), "AES");
             Cipher aes = Cipher.getInstance("AES/GCM/NoPadding");
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             byte[] nonce = new byte[12], aad = Arrays.copyOf(head, HEADER + 1);
             for (long i = 0; i < count; i++) {
                 int n = (int) Math.min(chunk, left);
-                byte[] block = readFully(in, n + 16);
+                readFully(in, block, n + 16);
                 for (int b = 0; b < 8; b++) nonce[11 - b] = (byte) (i >>> (8 * b));
                 aad[HEADER] = (byte) (i == count - 1 ? 1 : 0);
                 aes.init(Cipher.DECRYPT_MODE, aesKey, new GCMParameterSpec(128, nonce));
                 aes.updateAAD(aad);
-                byte[] plain;
-                try { plain = aes.doFinal(block); } catch (GeneralSecurityException e) { throw new IOException("The file is damaged or was changed", e); }
+                int got;
+                try { got = aes.doFinal(block, 0, n + 16, plain, 0); } catch (GeneralSecurityException e) { throw new IOException("The file is damaged or was changed", e); }
                 left -= n;
-                digest.update(plain);
-                if (out != null) out.write(plain);
+                digest.update(plain, 0, got);
+                if (out != null) out.write(plain, 0, got);
                 if (progress != null) progress.bytes(size - left, size);
             }
             if (in.read() != -1) throw new IOException("The file is damaged (extra bytes)");
@@ -79,7 +82,7 @@ public final class Thp {
         }
     }
 
-    /** Keys (by key id hex) and the name of an activation code (THA2 or THA3, docs/design.md). */
+    /** Keys (by key id hex) and the name of an activation code (THA2 or THA3). */
     public static final class Ring {
         public final java.util.Map<String, byte[]> keys = new java.util.LinkedHashMap<>();
         public String name = "";
@@ -125,13 +128,17 @@ public final class Thp {
 
     static byte[] readFully(InputStream in, int n) throws IOException {
         byte[] b = new byte[n];
+        readFully(in, b, n);
+        return b;
+    }
+
+    static void readFully(InputStream in, byte[] b, int n) throws IOException {
         int off = 0;
         while (off < n) {
             int r = in.read(b, off, n - off);
             if (r < 0) throw new IOException("The file is cut short");
             off += r;
         }
-        return b;
     }
 
     public static String hex(byte[] b) {
