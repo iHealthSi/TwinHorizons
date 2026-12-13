@@ -61,7 +61,7 @@ pick `TwinHorizons-save.json`. That page has all the steps.
 
 ## PC tools (no phone needed)
 
-The PC tools are a save manager, a story editor and a toolset window that holds them all. They work
+The PC tools are a save manager, a story editor, a Live2D viewer and a toolset window that holds them all. They work
 from your own copy of the game files on a Windows PC. You need Python 3.10 or newer and the `cryptography` package
 (`pip install cryptography`).
 
@@ -75,8 +75,8 @@ from your own copy of the game files on a Windows PC. You need Python 3.10 or ne
    game folder under **Tools > Edit toolset.local.json**. Or start a tool on its own: each folder in `pc/` has a
    launcher (`.cmd`) and a README; every tool takes `--game <game folder>`.
 
-The story editor's characters need the Live2D Cubism Core, which we may not ship: the editor tells
-you where to download it and where to put it.
+The story editor's characters and the Live2D viewer need the Live2D Cubism Core, which we may not ship: each tool
+tells you where to download it and where to put it.
 
 ## Repository content
 
@@ -86,6 +86,6 @@ Only the publisher's own code. No game files, copyrighted material or assets.
 - `tools/`: the publisher's tools, the PC unpack tool (`th_unpack.py`) and a save tool for a PC:
   `python tools/th_save.py --help` (adb and USB debugging; back up, restore or wipe the save).
   Tests: `python tools/test_th_save.py`, `python tools/test_th_unpack.py`.
-- `pc/`: the PC tools (`save-manager/`, `story-editor/`, `toolset/`), each with its README and tests.
+- `pc/`: the PC tools (`save-manager/`, `story-editor/`, `l2d-viewer/`, `toolset/`), each with its README and tests.
 
 Licence: see [LICENSE](LICENSE).

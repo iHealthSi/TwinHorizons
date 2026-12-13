@@ -1,0 +1,106 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>L2D render</title>
+<style>html,body{margin:0;background:transparent}canvas{display:block}</style>
+<script src="/core/live2dcubismcore.min.js"></script>
+<script src="/web/core-shim.js"></script>
+</head>
+<body>
+<canvas id="c" width="64" height="64"></canvas>
+<script type="module">
+// Export page, driven by render.mjs through window.__r: deterministic frames with a fixed time step.
+import { L2DModel } from "/web/runtime.js";
+import { SpineModel } from "/web/spine-model.js";
+import { RigModel } from "/web/rig-model.js";
+
+const canvas = document.getElementById("c");
+let gl = null, model = null, spine = false;
+
+window.__r = {
+  async load(base, model3, w, h) {
+    canvas.width = w; canvas.height = h;
+    gl = canvas.getContext("webgl2", { alpha: true, premultipliedAlpha: true, preserveDrawingBuffer: true, antialias: false });
+    model = await L2DModel.load(gl, base, model3, "/shaders/");
+    window.__model = model;
+    spine = false;
+    return { params: model.paramIds.length, drawables: model.drawableIds.length, repairs: model.repairs, startValues: model.startValues, motions: Object.keys(model.motions),
+             canvas: model.canvasInfo() };
+  },
+  // a Spine model, title or animated card (/api/model payload); opt: {background, logo, effects}
+  async loadSpine(key, w, h, opt) {
+    canvas.width = w; canvas.height = h;
+    gl = canvas.getContext("webgl2", { alpha: true, premultipliedAlpha: true, preserveDrawingBuffer: true, antialias: false, stencil: true });
+    const info = await (await fetch("/api/model/" + key)).json();
+    if (info.error) throw new Error(info.error);
+    model = info.format === "rig" ? await RigModel.load(gl, info) : await SpineModel.load(gl, info);
+    model.showBackground = opt.background !== false;
+    model.showLogo = opt.logo !== false;
+    model.showEffects = opt.effects !== false;
+    if (opt.aspect && model.setAspect) model.setAspect(opt.aspect);     // a title's screen shape (screen.js)
+    window.__model = model;
+    spine = true;
+    return { params: 0, drawables: model.slotIds.length, repairs: [], startValues: {}, motions: Object.keys(model.motions),
+             canvas: { w: 0, h: 0 }, scene: !!model.scene, particles: !!model.particles,
+             particleWarmup: model.particles ? model.particles.warmupSeconds() : 0 };
+  },
+  hide(ids) {
+    if (spine) {
+      const want = ids.map((id) => model.slotIds.indexOf(id)).filter((i) => i >= 0);
+      model.hidden = new Set([...want, ...(model.defaultHidden || [])]);   // a rig's second copies stay out
+      return want.length;
+    }
+    model.hidden = new Set(ids.map((id) => model.drawableIds.indexOf(id)).filter((i) => i >= 0));
+    return model.hidden.size;
+  },
+  play(name, loop) { return model.play(name, { loop, fadeIn: 0, fadeOut: 0 }); },
+  physics(on) { model.physicsOn = on; },
+  step(dt, n = 1) { for (let i = 0; i < n; i++) model.update(dt); return model.time; },
+  // exact clip clock: absolute step k plays clip time (k mod N) / fps, N = steps per clip period
+  clip: null, k: 0, N: 0, fps: 60,
+  setClip(name, fps) {
+    const dur = spine ? model.motionMeta[name] && model.motionMeta[name].duration : model.motionJson[name] && model.motionJson[name].Meta.Duration;
+    if (!dur) return false;
+    this.clip = name; this.fps = fps; this.k = 0;
+    this.N = Math.round(dur * fps);
+    return true;
+  },
+  // Spine: the particles start over every `frames` frames (particles.js periodic mode), so the video loops
+  particlePeriod(frames) { if (spine && model.particles) model.particles.setPeriod(frames, this.fps); },
+  tick(n = 1) {
+    for (let i = 0; i < n; i++) { model.stepClip(this.clip, (this.k % this.N) / this.fps, 1 / this.fps); this.k++; }
+    return this.k;
+  },
+  bounds() {
+    if (!spine) return model.bounds();
+    if (model.scene && model.showBackground !== false) return model.bounds(model.hidden);   // the scene's frame
+    return model.frameBounds(model.hidden);
+  },
+  boxes() { return model.drawableBoxes(); },
+  params() {
+    const p = model.core.parameters;
+    return model.paramIds.map((id, i) => ({ id, v: p.values[i], min: p.minimumValues[i], max: p.maximumValues[i], def: p.defaultValues[i] }));
+  },
+  draw(view) {
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    model.draw(view, canvas.width, canvas.height, null);
+    gl.finish();
+    return true;
+  },
+  // straight-alpha PNG from the canvas encoder (the canvas is premultiplied; the encoder un-premultiplies)
+  png() { return canvas.toDataURL("image/png"); },
+  alphaCount() {
+    const w = canvas.width, h = canvas.height, px = new Uint8Array(w * h * 4);
+    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    let n = 0;
+    for (let i = 3; i < px.length; i += 4) if (px[i]) n++;
+    return n;
+  },
+};
+window.__ready = true;
+</script>
+</body>
+</html>

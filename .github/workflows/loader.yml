@@ -62,3 +62,6 @@ jobs:
 
       - name: Save manager tests
         run: python pc/save-manager/test_save_gui.py
+
+      - name: Live2D viewer player tests
+        run: node pc/l2d-viewer/test_spine_js.mjs

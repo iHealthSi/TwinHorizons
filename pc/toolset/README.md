@@ -17,7 +17,7 @@ The app finds the repository folder above its exe (`--root <folder>` names it). 
 
 ## Tabs
 
-- **Save manager** and **Story editor**: tools with their own page. The tab starts the tool's launcher
+- **Save manager**, **Story editor** and **Live2D viewer**: tools with their own page. The tab starts the tool's launcher
   without opening the browser, waits for the page and shows it. A tool already running is shown, not started twice.
 - **Unpack** and **Save tool**: console tools. The command line is editable; press **Enter** or **Run**.
 - The bar has **Stop**, **Reload**, **Open in browser** and **Show log**. Stop, closing the app or a crash of the app
@@ -30,7 +30,7 @@ Every tool reads the game folder that `tools/th_unpack.py unpack --out <folder>`
 as `TH_GAME`.
 
 `toolset.local.json` (next to `toolset.json`, not in git) may also set `"python"` (the python.exe for `{python}`),
-`"env"` (environment of every tool) and add tools of your own:
+`"env"` (environment of every tool) and add tools of your own (a tool with the title of a listed tool replaces it):
 
 ```json
 {

@@ -3,7 +3,7 @@ using System.Text.Json;
 namespace ThToolset;
 
 /// <summary>The tool list (toolset.json): one tab per tool. toolset.local.json next to it (not in git) adds tools
-/// and may set the game folder.</summary>
+/// (one with the title of a listed tool replaces it, in its place) and may set the game folder.</summary>
 public sealed class ToolConfig
 {
     /// <summary>The game folder every tool gets as TH_GAME (the unpack tool's --out folder). Placeholders allowed.</summary>
@@ -24,7 +24,11 @@ public sealed class ToolConfig
         if (File.Exists(local))
         {
             var more = Read(local);
-            config.Tools.AddRange(more.Tools);
+            foreach (var t in more.Tools)
+            {
+                int i = config.Tools.FindIndex(x => string.Equals(x.Title, t.Title, StringComparison.OrdinalIgnoreCase));
+                if (i >= 0) config.Tools[i] = t; else config.Tools.Add(t);
+            }
             if (!string.IsNullOrWhiteSpace(more.Game)) config.Game = more.Game;
             if (!string.IsNullOrWhiteSpace(more.Python)) config.Python = more.Python;
             if (more.Env != null)
