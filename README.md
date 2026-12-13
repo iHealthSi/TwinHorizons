@@ -52,6 +52,13 @@ The start screen of the game has a **Manage saves** button. It offers the follow
 
 If the game cannot read the save at the start, it offers **New save** or **Save manager**. **New save** starts the game with a new clean save.
 
+### Your save from the old offline app
+
+If you played the old offline app before, get the update file from the
+**[Save Migration](https://github.com/iHealthSi/TwinHorizons-SaveMigration)** page and open it in the old app. The old app
+then copies your save to `Download/TwinHorizons-save`. In Twin Horizons, tap **Manage saves**, then **Import**, and
+pick `TwinHorizons-save.json`. That page has all the steps.
+
 ## PC tools (no phone needed)
 
 The PC tools are a save manager, a story editor and a toolset window that holds them all. They work
