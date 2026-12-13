@@ -18,6 +18,7 @@ import java.io.*;
 import java.security.MessageDigest;
 import java.util.*;
 import java.util.concurrent.*;
+import org.json.JSONObject;
 
 /**
  * The loader as a wizard: step 1 activate this phone, step 2 get the game files, step 3 install the game, then play.
@@ -144,6 +145,15 @@ public final class MainActivity extends Activity {
             Set<String> present = Store.files(this);
             for (String f : s.release.files) if (!present.contains(f)) s.missing.add(f);
             s.game = gameState(s.release);
+            // An update file carries a small delta in place of the whole game app: the app file is then not needed
+            // while the installed app is current, or while a delta from the installed app is here.
+            String gameFile = s.release.game.optString("file");
+            if (s.missing.contains(gameFile)) {
+                String sha = installedGameSha(s.release);
+                JSONObject delta = s.release.deltaFor(sha);
+                if (sha.equals(s.release.game.optString("sha256")) || (delta != null && present.contains(delta.optString("file"))))
+                    s.missing.remove(gameFile);
+            }
         } catch (Store.NeedsActivation e) {
             s.needsKey = true;
         } catch (IOException | RuntimeException e) {
@@ -170,6 +180,15 @@ public final class MainActivity extends Activity {
         long installed = Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode;
         if (installed > r.game.optLong("versionCode")) return "newer";
         return installedSha(info).equals(r.game.optString("sha256")) ? "current" : "older";
+    }
+
+    /** SHA-256 of the installed game APK when it has the release's signer, else "". */
+    private String installedGameSha(Store.Release r) {
+        try {
+            PackageInfo info = getPackageManager().getPackageInfo(r.gamePackage(), 0);
+            if (!r.game.optString("signerSha256").equals(DataProvider.signer(this, r.gamePackage()))) return "";
+            return installedSha(info);
+        } catch (PackageManager.NameNotFoundException e) { return ""; }
     }
 
     /** SHA-256 of the installed APK, cached by its install time. */
@@ -475,9 +494,13 @@ public final class MainActivity extends Activity {
                 int id = pi.createSession(params);
                 session = pi.openSession(id);
                 String sha;
-                try (OutputStream out = session.openWrite("base.apk", 0, size); InputStream in = Store.open(this, r.game.getString("file"))) {
-                    sha = Thp.decrypt(Store.keyFor(this, in), in, out, (d, t) -> installProgress(d, t));
-                    session.fsync(out);
+                if (Store.files(this).contains(r.game.getString("file"))) {
+                    try (OutputStream out = session.openWrite("base.apk", 0, size); InputStream in = Store.open(this, r.game.getString("file"))) {
+                        sha = Thp.decrypt(Store.keyFor(this, in), in, out, (d, t) -> installProgress(d, t));
+                        session.fsync(out);
+                    }
+                } else {
+                    sha = installFromDelta(r, session, size);
                 }
                 if (!sha.equals(r.game.getString("sha256"))) throw new IOException("the game file does not match the signed release");
                 int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
@@ -492,6 +515,29 @@ public final class MainActivity extends Activity {
                 runOnUiThread(() -> { busy = false; setBanner(Kind.BAD, "The game was not installed: " + m); refresh(); });
             }
         });
+    }
+
+    /** Rebuilds the new game APK from the installed one and the signed delta, straight into the install session. */
+    private String installFromDelta(Store.Release r, PackageInstaller.Session session, long size) throws Exception {
+        PackageInfo info = getPackageManager().getPackageInfo(r.gamePackage(), 0);
+        JSONObject delta = r.deltaFor(installedGameSha(r));
+        if (delta == null) throw new IOException("this update has no delta for the installed game app. Open the full game file (TwinHorizons-full.thpack)");
+        File plain = new File(getCacheDir(), "game-delta.bin");
+        try {
+            try (InputStream in = Store.open(this, delta.getString("file")); OutputStream out = new FileOutputStream(plain)) {
+                String got = Thp.decrypt(Store.keyFor(this, in), in, out, null);
+                if (!got.equals(delta.getString("sha256")) || plain.length() != delta.getLong("size"))
+                    throw new IOException("the game app delta does not match the signed release");
+            }
+            try (OutputStream out = session.openWrite("base.apk", 0, size); InputStream in = new BufferedInputStream(new FileInputStream(plain))) {
+                String sha = ApkDelta.rebuild(new File(info.applicationInfo.sourceDir), in, r.game.getString("sha256"), size, out,
+                        (d, t) -> installProgress(d, t));
+                session.fsync(out);
+                return sha;
+            }
+        } finally {
+            if (!plain.delete() && plain.exists()) plain.deleteOnExit();
+        }
     }
 
     private void installProgress(long done, long total) {

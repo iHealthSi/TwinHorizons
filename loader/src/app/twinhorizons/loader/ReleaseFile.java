@@ -30,10 +30,12 @@ public final class ReleaseFile {
     public final String release;
     public final int sequence;
     public final boolean update;
+    /** Lowest loader versionCode that can use this file (header kinds 2 and 3), else 0. */
+    public final int minLoader;
     public final List<Entry> entries;
 
-    private ReleaseFile(String release, int sequence, boolean update, List<Entry> entries) {
-        this.release = release; this.sequence = sequence; this.update = update; this.entries = entries;
+    private ReleaseFile(String release, int sequence, boolean update, int minLoader, List<Entry> entries) {
+        this.release = release; this.sequence = sequence; this.update = update; this.minLoader = minLoader; this.entries = entries;
     }
 
     /** Reads the header; `in` then stands at the first file's bytes. */
@@ -45,7 +47,10 @@ public final class ReleaseFile {
             if (!Arrays.equals(magic, MAGIC)) throw new IOException("This is not a Twin Horizons game file. Pick the file that ends in .thpack");
             int sequence = d.readInt();
             int kind = d.readUnsignedByte();
-            if (kind > 1) throw new IOException("Unknown release file version: update the loader");
+            // 0 full, 1 update; 2 and 3 the same with a u32 minimum loader versionCode (loaders before 0.0.7 stop here).
+            if (kind > 3) throw new IOException("Unknown release file version: update the loader");
+            int minLoader = kind >= 2 ? d.readInt() : 0;
+            if (minLoader < 0) throw damaged();
             String release = text(d, 64);
             int count = d.readInt();
             if (count < 1 || count > MAX_ENTRIES) throw damaged();
@@ -59,7 +64,7 @@ public final class ReleaseFile {
                 if (!validName(name) || !seen.add(name) || size < 0 || size > MAX_SIZE) throw damaged();
                 entries.add(new Entry(name, size, sha));
             }
-            return new ReleaseFile(release, sequence, kind == 1, Collections.unmodifiableList(entries));
+            return new ReleaseFile(release, sequence, kind == 1 || kind == 3, minLoader, Collections.unmodifiableList(entries));
         } catch (EOFException e) {
             throw new IOException("The release file is cut short; download it again", e);
         }

@@ -57,6 +57,7 @@ final class Store {
         if (raw == null) throw new IOException("The file cannot be read; pick it again");
         try (InputStream in = new BufferedInputStream(raw, 1 << 20)) {
             ReleaseFile f = ReleaseFile.read(in);
+            if (f.minLoader > loaderVersionCode(c)) throw new IOException(NEEDS_NEWER_LOADER);
             File dir = dir(c);
             if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("Cannot create the loader's release folder");
             int current = checkedSequence(c);
@@ -92,6 +93,17 @@ final class Store {
         try { r = read(c, part); }
         catch (NeedsActivation e) { return; }
         if (r.sequence < current) throw new IOException("This game file holds an older version than the one already unpacked; the newer one stays");
+    }
+
+    static final String NEWEST_LOADER = "https://github.com/iHealthSi/TwinHorizons/releases/latest";
+    static final String NEEDS_NEWER_LOADER = "This game file needs a newer loader. Install the newest loader from "
+            + NEWEST_LOADER + " over this one, then open the game file again. Nothing was changed.";
+
+    static long loaderVersionCode(Context c) {
+        try {
+            android.content.pm.PackageInfo p = c.getPackageManager().getPackageInfo(c.getPackageName(), 0);
+            return android.os.Build.VERSION.SDK_INT >= 28 ? p.getLongVersionCode() : p.versionCode;
+        } catch (android.content.pm.PackageManager.NameNotFoundException e) { return 0; }
     }
 
     /** Deletes unpacked .thp files that the current signed release no longer lists. */
@@ -216,6 +228,16 @@ final class Store {
             for (int i = 0; i < a.length(); i++) files.add(a.getString(i));
         }
         String gamePackage() { return manifest.optString("packageName"); }
+        /** The signed delta that turns the installed game APK (SHA-256 hex) into this release's, or null. */
+        JSONObject deltaFor(String installedSha) {
+            JSONArray d = body.optJSONArray("apkDeltas");
+            if (d == null || installedSha == null || installedSha.isEmpty()) return null;
+            for (int i = 0; i < d.length(); i++) {
+                JSONObject o = d.optJSONObject(i);
+                if (o != null && installedSha.equals(o.optString("sourceSha256")) && files.contains(o.optString("file"))) return o;
+            }
+            return null;
+        }
     }
 
     /** The unpacked release, decrypted and checked against the publisher signature. */
@@ -227,6 +249,10 @@ final class Store {
         Release r = read(c, index);
         // An index taken unchecked (no content key then) is checked here once the key is there: it may not be older
         // than the release this phone checked before.
+        JSONObject min = r.body.optJSONObject("minLoader");
+        if (min != null && min.optLong("versionCode") > loaderVersionCode(c))
+            throw new IOException("These game files need loader " + min.optString("version", "") + " or newer. Install it from "
+                    + NEWEST_LOADER + " over this one.");
         if (r.sequence < prefs(c).getInt(CHECKED, 0))
             throw new IOException("These game files are older than the version this phone had; open the newest game file (.thpack) again");
         if (prefs(c).getInt(CHECKED, -1) != r.sequence) prefs(c).edit().putInt(CHECKED, r.sequence).remove("sequence").apply();

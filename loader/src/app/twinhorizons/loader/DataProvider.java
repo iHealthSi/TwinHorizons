@@ -94,7 +94,7 @@ public final class DataProvider extends ContentProvider {
                 writer(pipe[1], out -> out.write(data));
             } else if (path.size() == 2 && path.get(0).equals("pack")) {
                 String name = path.get(1) + ".thp";
-                if (!r.files.contains(name) || name.startsWith("g-")) throw new FileNotFoundException("Not a pack of this release: " + path.get(1));
+                if (!r.files.contains(name) || name.startsWith("g-") || name.startsWith("d-")) throw new FileNotFoundException("Not a pack of this release: " + path.get(1));
                 writer(pipe[1], out -> {
                     try (InputStream in = Store.open(c, name)) { Thp.decrypt(Store.keyFor(c, in), in, out, null); }
                 });
