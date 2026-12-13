@@ -14,7 +14,7 @@ You need three things:
 2. **Your copy of the game files**, downloaded to the phone.
 3. **An activation code** for your phone.
 
-Free space: about 20 GB during setup, about 14 GB afterwards.
+A 64-bit Android phone (almost every phone sold since 2017). Free space: about 20 GB during setup, about 14 GB afterwards.
 
 ## Installation
 
@@ -36,11 +36,14 @@ Keep the loader installed: the game starts only when the loader on the same phon
 
 ## Update to a new version
 
-1. Open the loader. Tap **Open update file** and pick the update file.
-   If you skipped an update, pick every update file you missed (you can pick several at once).
-2. The loader asks for a new activation code on each update. Get the new code, paste it into the loader, and tap **Activate**.
-3. If the loader shows **Update game**, tap it and confirm.
-4. Tap **Play**. The game keeps the files that did not change and installs the rest.
+1. Install the newest loader from the **[Releases page](../../releases/latest)** over the one you have.
+   An older loader cannot install the game app from the update file and says a game file is missing.
+2. Open the loader. Tap **Open update file** and pick the update file. One update file brings any older version
+   up to date, also when you skipped versions.
+3. The loader asks for a new activation code on each update. Get the new code, paste it into the loader, and tap **Activate**.
+4. If the loader shows **Update game**, tap it and confirm. The loader builds the new game app from the installed
+   one and the small part the update file carries.
+5. Tap **Play**. The game keeps the files that did not change and installs the rest.
 
 ## Save Management
 
