@@ -225,6 +225,10 @@ final class Store {
         long stamp = index.lastModified() * 31 + index.length();
         synchronized (Store.class) { if (cached != null && cachedStamp == stamp) return cached; }
         Release r = read(c, index);
+        // An index taken unchecked (no content key then) is checked here once the key is there: it may not be older
+        // than the release this phone checked before.
+        if (r.sequence < prefs(c).getInt(CHECKED, 0))
+            throw new IOException("These game files are older than the version this phone had; open the newest game file (.thpack) again");
         if (prefs(c).getInt(CHECKED, -1) != r.sequence) prefs(c).edit().putInt(CHECKED, r.sequence).remove("sequence").apply();
         synchronized (Store.class) { cached = r; cachedStamp = stamp; }
         return r;

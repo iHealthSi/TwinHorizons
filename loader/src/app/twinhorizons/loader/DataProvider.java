@@ -118,7 +118,10 @@ public final class DataProvider extends ContentProvider {
                 out.flush();
                 end.close();
             } catch (Throwable e) {
-                try { end.closeWithError(e.getMessage() == null ? "read failed" : e.getMessage()); } catch (IOException ignored) { }
+                String m = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                try { end.closeWithError(m); } catch (IOException ignored) { }
+            } finally {
+                try { end.close(); } catch (IOException ignored) { } // does nothing when already closed
             }
         });
     }

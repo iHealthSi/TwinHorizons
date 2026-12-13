@@ -70,9 +70,9 @@ public final class ReleaseFile {
         return name.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,95}\\.thp") && !name.contains("..");
     }
 
-    public long totalSize() {
+    public long totalSize() throws IOException {
         long n = 0;
-        for (Entry e : entries) n = Math.addExact(n, e.size);
+        try { for (Entry e : entries) n = Math.addExact(n, e.size); } catch (ArithmeticException x) { throw damaged(); }
         return n;
     }
 
@@ -90,7 +90,8 @@ public final class ReleaseFile {
     /** Bytes that unpack() writes into `dir` (a kept file of the right size counts as kept; unpack checks its hash). */
     public long bytesNeeded(File dir, int current) throws IOException {
         long n = 0;
-        for (Entry e : entries) if (!keeps(e, dir, current, false)) n = Math.addExact(n, e.size);
+        try { for (Entry e : entries) if (!keeps(e, dir, current, false)) n = Math.addExact(n, e.size); }
+        catch (ArithmeticException x) { throw damaged(); }
         return n;
     }
 
