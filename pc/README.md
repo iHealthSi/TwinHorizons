@@ -41,7 +41,7 @@ repository folder.
 
        python tools/th_unpack.py id
 
-   Choose a password. The tool prints your PC id. Send the PC id and your name to the publisher to get an activation
+   Choose a password. The tool prints your PC id. Send in the PC id and your name to get an activation
    code for the PC.
    Keep the password. If you lose it, you need a new PC id and a new code.
 
