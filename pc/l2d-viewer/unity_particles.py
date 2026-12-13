@@ -191,8 +191,10 @@ def _material(b, pptr, out_dir, textures):
     return {"tex": tex_file, "tint": tint or [1, 1, 1, 1], "blend": blend, "st": st, "shader": shader}
 
 
-def extract(bundles_root, rel, root_name, out_dir):
+def extract(bundles_root, rel, root_name, out_dir, unit=1.0, offset=(0.0, 0.0), world=WORLD, group=None):
     """Write <out_dir>/particles.json (+ ptex-N.png) for the particle systems under the transform named root_name.
+    unit: scene units per root unit; offset: the scene place of the root (scene units); world: scene units per Unity
+    world unit; group(names): "back" or "front" from the transform names, leaf first (default: the parent's name).
     Returns the report: {"version", "world", "systems": [...]}."""
     os.makedirs(out_dir, exist_ok=True)
     b = _Bundles(bundles_root, rel)
@@ -227,6 +229,8 @@ def extract(bundles_root, rel, root_name, out_dir):
         if not names or names[-1] != root_name or not active:
             continue
         pos, rot, scl = _world(chain)
+        pos = (pos[0] * unit + offset[0], pos[1] * unit + offset[1], pos[2] * unit)
+        scl = tuple(v * unit for v in scl)
         own = chain[0][2]
         rend = comps.get("ParticleSystemRenderer")
         if not rend:
@@ -240,7 +244,7 @@ def extract(bundles_root, rel, root_name, out_dir):
             continue
         I, S, E = p["InitialModule"], p["ShapeModule"], p["EmissionModule"]
         sysrep = {
-            "name": go["m_Name"], "group": names[1] if len(names) > 2 else "", "order": r.get("m_SortingOrder", 0),
+            "name": go["m_Name"], "group": group(names) if group else (names[1] if len(names) > 2 else ""), "order": r.get("m_SortingOrder", 0),
             "pos": [round(v, 3) for v in pos], "rot": [round(v, 6) for v in rot], "scale": [round(v, 5) for v in scl],
             "ownScale": [round(v, 5) for v in own], "scaling": p.get("scalingMode", 0), "space": p.get("moveWithTransform", 0),
             "duration": p["lengthInSec"], "loop": bool(p["looping"]), "prewarm": bool(p["prewarm"]),
@@ -292,7 +296,7 @@ def extract(bundles_root, rel, root_name, out_dir):
             mods["force"] = {"x": curve(F["x"]), "y": curve(F["y"]), "z": curve(F["z"]), "world": bool(F["inWorldSpace"])}
         sysrep["mods"] = mods
         systems.append(sysrep)
-    rep = {"version": VERSION, "world": WORLD, "root": root_name, "systems": systems}
+    rep = {"version": VERSION, "world": world, "root": root_name, "systems": systems}
     with open(os.path.join(out_dir, "particles.json"), "w", encoding="utf-8") as f:
         json.dump(rep, f, indent=None, separators=(",", ":"))
     return rep

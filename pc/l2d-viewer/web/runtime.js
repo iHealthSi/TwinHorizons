@@ -38,6 +38,8 @@ async function loadTexture(gl, url) {
   return tex;
 }
 
+const EASE = 0.3;                          // seconds: the baseline goes back to the start pose after a cross-fade
+
 // Parameter ids differ between old (PARAM_ANGLE_X) and new (ParamAngleX) Cubism naming.
 const LOOK = {
   angleX: ["PARAM_ANGLE_X", "ParamAngleX"], angleY: ["PARAM_ANGLE_Y", "ParamAngleY"],
@@ -134,6 +136,10 @@ export class L2DModel extends CubismUserModel {
         m.startValues = { parameters: Object.keys(sv.Parameters || {}).length, parts: m.partStart.length };
       }
     } catch (e) { m.startValues = { error: String(e) }; }
+    m.getModel().saveParameters();
+    m.baseline = Float32Array.from(m.core.parameters.values);     // the start pose (restored after each cross-fade)
+    m.motionPose = null;
+    m.fadeEnd = null;
     m.applyPartStart();
     m.getModel().update();          // vertex positions for the nearest-vertex search
     m.repairs = m.repairMesh();
@@ -190,6 +196,18 @@ export class L2DModel extends CubismUserModel {
     else mo._isLoop = loop;
     if (typeof mo.setLoopFadeIn === "function") mo.setLoopFadeIn(false);
     else mo._isLoopFadeIn = false;
+    // a cross-fade blends the old and the new clip over the baseline that loadParameters() restores each frame;
+    // over the start pose, a quarter of that pose showed mid-fade: every restart of a looping idle clip pulled
+    // the arm toward it (girl02 base body, Mgirl02_stand: PARAM_ARM_R 3.95 -> 2.75 for a few frames). The fade
+    // now runs over the pose of the moment it starts; the start pose comes back when it is over (update()).
+    if (this.motionPose && fadeIn > 0 && !this._motionManager.isFinished()) {
+      const v = this.core.parameters.values;
+      v.set(this.motionPose);
+      this.getModel().saveParameters();
+      this.fadeFrom = Float32Array.from(this.motionPose);
+      this.fadeEnd = this.time + Math.max(fadeIn, fadeOut);
+      this.easeEnd = null;
+    }
     this._motionManager.startMotionPriority(mo, false, priority);
     this.current = name;
     this.queue = then;
@@ -204,10 +222,25 @@ export class L2DModel extends CubismUserModel {
   update(dt) {
     const model = this.getModel();
     this.time += dt;
+    // the cross-fade is over: the baseline goes back to the start pose. Over EASE seconds, not at once: a parameter
+    // that the new clip does not drive (a reaction cut short by the idle clip) would jump otherwise.
+    if (this.fadeEnd !== null && this.fadeEnd !== undefined && this.time >= this.fadeEnd && this.baseline) {
+      this.fadeEnd = null;
+      this.easeEnd = this.time + EASE;
+    }
+    if (this.easeEnd !== null && this.easeEnd !== undefined && this.baseline) {
+      const w = Math.min(1, 1 - (this.easeEnd - this.time) / EASE), v = this.core.parameters.values;
+      const from = this.fadeFrom && this.fadeFrom.length === v.length ? this.fadeFrom : this.baseline;
+      for (let i = 0; i < v.length; i++) v[i] = from[i] + (this.baseline[i] - from[i]) * w;
+      model.saveParameters();
+      if (w >= 1) { this.easeEnd = null; this.fadeFrom = null; }
+    }
     model.loadParameters();
     this.applyPartStart();
     const playing = !this._motionManager.isFinished();
     if (playing) this._motionManager.updateMotion(model, dt);
+    if (this.motionPose && this.motionPose.length === this.core.parameters.values.length) this.motionPose.set(this.core.parameters.values);
+    else this.motionPose = Float32Array.from(this.core.parameters.values);     // the clips' pose (before blink, look)
     if (this._motionManager.isFinished() && this.queue) {
       const q = this.queue;
       this.queue = null;

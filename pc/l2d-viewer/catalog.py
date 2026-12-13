@@ -112,7 +112,12 @@ def names(tables, lang_path=None, cards_path=None):
                 g = int(r["GirlId"])
             except (KeyError, ValueError):
                 continue
-            out["girl%02d" % g] = {"name": L.get("_GirlInfo.%d.GirlName" % g) or r.get("GirlCode", ""),
+            # the English name: GirlName, or for other characters BoyName, ManName, AnimalName, MonsterName, then
+            # NickName; the table's GirlCode (a Chinese code like "tongzi") only when the text has none
+            en = next((L.get("_GirlInfo.%d.%s" % (g, f)) for f in ("GirlName", "BoyName", "ManName", "AnimalName",
+                                                                   "MonsterName", "NickName")
+                       if L.get("_GirlInfo.%d.%s" % (g, f))), "")
+            out["girl%02d" % g] = {"name": en or r.get("GirlCode", ""),
                                    "nick": L.get("_GirlInfo.%d.NickName" % g, "")}
         # cards: Genre 1, Detail = girl, ModelId -> model; keep the highest Level row of a model
         for r in read_table(cards_path, must="ModelId"):
@@ -253,11 +258,175 @@ def build(bundles, cache, tables):
         })
     import spine_catalog                       # imports this module: import it here, not at the top
     models += spine_catalog.models(bundles, cache, tables, nm)
+    models = merge_same_models(models, cache)
+    usage = load_usage(cache)
     girls = {}
+    listed = []
     for m in models:
-        girls.setdefault(m["girl"], {"girl": m["girl"], "name": m["girlName"], "count": 0})
-        girls[m["girl"]]["count"] += 1
-    return {"models": models, "girls": list(girls.values())}
+        group = arrange(m, nm)
+        if group is None:
+            continue
+        listed.append(m)
+        if usage is not None and m["key"] in usage.get("unused", ()):
+            m["unused"] = True
+        g = girls.setdefault(group, {"girl": group, "name": group_name(group, nm), "count": 0,
+                                     "section": section_of(group)})
+        g["count"] += 1
+        m["girlName"] = g["name"]
+    return {"models": listed, "girls": list(girls.values()), "usage": usage is not None}
+
+
+# ------------------------------------------------------------------------------------------------ list arrangement
+# How the list groups and names the models (the viewer's choices, Alex 2026-12-13): the bundle folders (girlNN) are
+# kept as keys; a model may be shown under another group (m["group"]).
+# One character with two ids in the game data: shown as one.
+MERGE = {"girl117": "girl113",      # Cecilia is Allocer
+         "girl116": "girl106"}      # Nidhogg: the boy (106) and the dragon (116), same name in the English text
+GROUP_NAMES = {"girl113": "Allocer (Cecilia)",
+               "girl118": "Yui (Final Backup)",      # the story's Final Backup is Yui (main2.nstory1107126)
+               "girl120": "Asuka (Joker)",           # Asuka, in Joker's body (the stitched patch and crown)
+               "girl125": "Unnamed enemy (mon_249)", # no name in the English text; its atlas parts are mon_249_*
+               "props": "Props and UI animations", "title": "Title screens"}
+# the models of a merged character: which one each is (the English text names them)
+MERGED_NAMES = {"girl113/l2d01": "Allocer", "girl117/l2d01": "Cecilia",
+                "girl106/l2d01": "Nidhogg (boy)", "girl116/l2d01": "Nidhogg (dragon)"}
+CUSTOM = {"girl27", "girl201", "girl202", "girl203", "girl204"}    # not in the original game: Neptune, Railgun
+# Spine bundles that are props of event screens, not characters (atlas part names in brackets)
+PROPS = {"girl301/2da01": "Envelope (thank-you letter)", "girl302/2da01": "Amusement park",
+         "girl303/2da01": "Tower event: balls", "girl303/2da02": "Tower event: figure",
+         "girl303/2da03": "Tower event: boxes", "girl303/2da04": "Tower event: fire and balls",
+         "girl304/2da3001": "Lottery wheel", "girl1001/2daqiqiu": "Balloon"}
+
+
+def arrange(m, nm):
+    """Set m["group"] (the list group) and, for props and sketches, its name; returns the group."""
+    girl, suit = m["key"].split("/")
+    group = MERGE.get(girl, girl)
+    if m["key"] in MERGED_NAMES:
+        m["name"] = MERGED_NAMES[m["key"]]
+    if m["key"] in PROPS:
+        group, m["name"], m["kind"] = "props", PROPS[m["key"]], "Prop"
+    elif girl == "girl1002":
+        return None     # the girls of the Snow, Sky and Shards titles: each title screen shows them (not listed twice)
+    elif girl == "girl304" and re.match(r"2da\d\d$", suit):
+        # girl304/2daNN: a white sketch of girl NN (the Railgun gacha screen shows girl304_2da01)
+        group, m["name"], m["kind"] = "girl%s" % suit[3:], "Sketch", "Sketch"
+    m["group"] = group
+    return group
+
+
+def group_name(group, nm):
+    return GROUP_NAMES.get(group) or nm.get(group, {}).get("name") or group
+
+
+def section_of(group):
+    if group == "title":
+        return "title"
+    if group in ("props",):
+        return "props"
+    if group in CUSTOM:
+        return "custom"
+    n = re.match(r"girl(\d+)$", group)
+    return "main" if n and int(n.group(1)) < 100 else "other"
+
+
+_HASHES = {}
+_HASH_LOCK = __import__("threading").Lock()
+
+
+def _model_hash(cache, key):
+    """Hash of an unpacked Live2D model's moc3 and textures, or None when it is not unpacked. Kept in
+    <cache>/model-hashes.json by the moc3's size and time (reading the textures takes a while)."""
+    import hashlib
+    d = os.path.join(cache, "models", *key.split("/"))
+    moc = os.path.join(d, key.split("/")[1] + ".moc3")
+    if not os.path.isfile(moc):
+        return None
+    store = os.path.join(cache, "model-hashes.json")
+    td = os.path.join(d, "textures")
+    files = [moc] + (sorted(os.path.join(td, f) for f in os.listdir(td)) if os.path.isdir(td) else [])
+    # the tag holds the size and time of every file, so a changed texture is hashed again
+    tag = ";".join("%d:%d" % (st.st_size, int(st.st_mtime)) for st in map(os.stat, files))
+    with _HASH_LOCK:
+        if store not in _HASHES:
+            try:
+                with open(store, encoding="utf-8") as f:
+                    _HASHES[store] = json.load(f)
+            except (OSError, ValueError):
+                _HASHES[store] = {}
+        known = _HASHES[store].get(key)
+    if known and known[0] == tag:
+        return known[1]
+    h = hashlib.sha1()
+    for p in files:
+        with open(p, "rb") as f:
+            h.update(f.read())
+    with _HASH_LOCK:
+        _HASHES[store][key] = [tag, h.hexdigest()]
+        snapshot = dict(_HASHES[store])
+        try:
+            with open(store + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(snapshot, f)
+            os.replace(store + ".tmp", store)
+        except OSError:
+            pass
+    return h.hexdigest()
+
+
+def merge_same_models(models, cache):
+    """Two Live2D bundles of one girl with the same model (Neptune's l2d01 and l2d9103: same moc3, textures and
+    clips, kept by the game under a card id and a dress-up id): one entry, the other id in m["also"]."""
+    # only bundles of one girl within 2 % of each other's size are compared (Neptune's two differ by 227 bytes, the
+    # Nurse dress-ups l2d7017 and their copies l2d33 by up to 31 KB of 3.4 MB)
+    near = set()
+    by_girl = {}
+    for m in models:
+        if m.get("format") == "live2d":
+            by_girl.setdefault(m["girl"], []).append(m)
+    for ms in by_girl.values():
+        ms = sorted(ms, key=lambda x: x.get("bytes", 0))
+        for i, a in enumerate(ms):
+            for b in ms[i + 1:]:
+                if b.get("bytes", 0) - a.get("bytes", 0) > 0.02 * a.get("bytes", 0):
+                    break
+                near.update((a["key"], b["key"]))
+    seen, out = {}, []
+    for m in models:
+        if m.get("format") != "live2d" or m["key"] not in near:
+            out.append(m)
+            continue
+        h = _model_hash(cache, m["key"])
+        first = seen.get((m["girl"], h)) if h else None
+        # one entry only when nothing is lost: same name, or one of them has no game name ("Model 33"); a model the
+        # game uses under two names (Casual l2d01 and Birthday l2d22) keeps both entries
+        if first is not None and not (first["name"] == m["name"] or "Model" in (first.get("kind"), m.get("kind"))):
+            out.append(m)
+            continue
+        if first is not None:
+            # the entry with a game name leads (girl15/l2d33 is her Nurse dress-up l2d7017); a dress-up skin's name
+            # over a card's
+            rank = {"Dress-up skin": 3, "Live2D card": 2, "Card": 2, "Outfit": 1}
+            if rank.get(m.get("kind"), 0) > rank.get(first.get("kind"), 0):
+                lead, other = m, first
+                out[out.index(first)] = lead
+                seen[(m["girl"], h)] = lead
+            else:
+                lead, other = first, m
+            lead["also"] = lead.get("also", []) + other.get("also", []) + [other["suit"]]
+            continue
+        if h:
+            seen[(m["girl"], h)] = m
+        out.append(m)
+    return out
+
+
+def load_usage(cache):
+    """The unused-model list (usage.py) of this game folder, or None while it is not made yet."""
+    try:
+        with open(os.path.join(cache, "usage.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
 
 
 def thumbnail(bundles, cache, key):
@@ -286,9 +455,14 @@ def parse_region(s):
         return None
 
 
-def behaviour(key, rep, anim, tables=None):
+SPINE_REGION_UNIT = 100.0   # action.txt regions of a Spine skin are in Unity units; the skeleton is drawn at 0.01 [INFER]
+
+
+def behaviour(key, rep, anim, tables=None, spine=False):
     """What the viewer plays for this model, resolved to clip names present in the bundle. Without tables: the
-    model's _stand clip only."""
+    model's _stand clip only. spine: a Spine dress-up skin (girlNN/2daXXXX): the same tables drive it in the game
+    (rows with dressId = the skin's ModelId, sequences and motions of its clips); only its own rows count (the girl's
+    default rows are for her Live2D outfits), and regions are scaled to skeleton units (SPINE_REGION_UNIT)."""
     clips = set(rep["motions"])
     girl, suit = key.split("/")
     # a base body plays the clips of a donor outfit (base_models.py), so it takes that outfit's table rows too: most
@@ -297,6 +471,11 @@ def behaviour(key, rep, anim, tables=None):
     if donor:
         suit = donor.split("/")[1]
     g, mid = girl_id(girl), model_id(suit)
+    if spine:
+        m = re.match(r"2da(\d+)$", suit)
+        mid = int(m.group(1)) if m else -1
+        if mid < 1000:          # not a dress-up skin (title girls 2da01..03): no table rows of its own
+            tables = None
     stand = next((m for m in sorted(clips) if m.lower().endswith("_stand")), None)
     fallback = {"source": "fallback", "idle": [[{"clip": stand, "weight": 1}]] if stand else [], "idleR": [],
                 "actions": [], "look": [], "clipInfo": {}}
@@ -361,6 +540,8 @@ def behaviour(key, rep, anim, tables=None):
     own_names = {r.get("action") for r in own}
     default = [r for r in rows if not dress_ids(r) and r.get("action") not in own_names and
                (not r.get("activate") or "ui_main" in r.get("activate") or "ui_coffee" in r.get("activate"))]
+    if spine:
+        default = []
     mine = own + default
 
     def cells_of(r):
@@ -384,6 +565,10 @@ def behaviour(key, rep, anim, tables=None):
     for r in mine:
         act = r.get("action", "")
         reg = parse_region(r.get("region", ""))
+        if reg and spine:
+            reg = [v * SPINE_REGION_UNIT for v in reg]
+        if not reg and spine:
+            continue
         if not reg:
             rid = (r.get("region") or "").strip()
             if not re.match(r"^[A-Za-z_][\w.]*$", rid):
@@ -427,7 +612,7 @@ def behaviour(key, rep, anim, tables=None):
         p = r.get("Parameter")
         if p and (r.get("GirlId") == str(g) or p not in lk):
             lk[p] = {"param": p, "limit": lim, "dir": int(r.get("Dir") or 1)}
-    look = list(lk.values())
+    look = [] if spine else list(lk.values())       # look-at moves Live2D parameters; a skeleton has none
     if not idle:
         idle = fallback["idle"]
     return {"source": "tables", "idle": idle, "idleR": idle_r, "actions": actions, "look": look,

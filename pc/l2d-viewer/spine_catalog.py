@@ -57,7 +57,7 @@ HALL = [("bg/bg_login1_png.u", "bg1.png", "stretch", None), ("bg/bg_login2_png.u
 # skeleton: scan() finds exactly these four (2026-12-11). unity_rig.py reads them, web/rig-model.js plays them.
 RIGS = {"girl03/2da3022": "2danimation/girl03_2da3022.u", "girl10/2da80011": "2danimation/girl10_2da80011.u",
         "girl14/2da3008": "2danimation/girl14_2da3008.u", "title/oldlogin": "2danimation/bglogin02_2da.u"}
-RIG_TITLE = "Old title (bglogin02, not loaded by the game)"
+RIG_TITLE = "City (old title)"
 # the picture the game would put on a rig's empty root SpriteRenderer: UI_Login.lua (commented block) sets
 # BG/bg_login02.png on Login_Effect, whose renderer is 19.2 x 14.4 units (m_Size; 1920 x 1440 at 100 px per unit)
 RIG_BACKDROPS = {"title/oldlogin": ("bg/bg_login02_png.u", "Login_Effect", (19.2, 14.4))}
@@ -206,6 +206,12 @@ def names(tables):
     return out
 
 
+def rig_bundle(bundles, key):
+    """Path of a sprite rig's bundle (RIGS), or None when the game folder lacks it. A bundle without sprites (the
+    old title in this game build) takes them from its dependencies (unity_rig.extract)."""
+    return picture_bundle(bundles, RIGS[key])
+
+
 def card_by_particular(tables):
     """{(girl, particular): (card title, outfit, card id)} of the highest level card row: names a 2da3xxx bundle that
     no L2dCardId names (3xxx -> card xxx, the bundle naming of the moving card art) [INFER]."""
@@ -229,8 +235,7 @@ def models(bundles, cache, tables, girl_names):
     nm = names(tables)
     byp = card_by_particular(tables)
     rows = []
-    rigs = [(k.split("/")[0], k.split("/")[1], picture_bundle(bundles, rel)) for k, rel in RIGS.items()
-            if not k.startswith("title/")]
+    rigs = [(k.split("/")[0], k.split("/")[1], rig_bundle(bundles, k)) for k in RIGS if not k.startswith("title/")]
     for girl, suit, path in scan(bundles, cache) + [r for r in rigs if r[2]]:
         key = girl + "/" + suit
         info = dict(nm.get(key, {}))
@@ -253,7 +258,7 @@ def models(bundles, cache, tables, girl_names):
             "thumb": os.path.isfile(os.path.join(cache, "thumbs", key + ".png")),
         })
     titles = [(n, t["name"], "title") for n, t in TITLES.items()]
-    titles += [(k.split("/")[1], RIG_TITLE, "rig") for k, rel in RIGS.items() if k.startswith("title/") and picture_bundle(bundles, rel)]
+    titles += [(k.split("/")[1], RIG_TITLE, "rig") for k in RIGS if k.startswith("title/") and rig_bundle(bundles, k)]
     for n, title, fmt in titles:
         key = "title/" + n
         rows.append({"key": key, "girl": "title", "suit": n, "modelId": -1, "girlName": "Title screens",
@@ -328,7 +333,7 @@ def extract_title(bundles, name, out_dir):
 # that is not clear gives way to that rule: 1.9424 for a skeleton less than 1350 high, else 1, at the card centre [INFER].
 CARD = (1080.0, 1920.0)
 HALF_BOARD = 1080.0 / 556.0
-CARD_VERSION = 2   # bump when card scenes change: card.json is made again
+CARD_VERSION = 3   # bump when card scenes change: card.json is made again
 
 
 def card_layouts():
@@ -467,6 +472,139 @@ def extract_card_scene(bundles, key, model_dir):
     scene = {"frame": list(CARD), "back": back, "front": front,
              "spine": {"key": key, "x": x, "y": y, "scale": s, "bones": {}}, "background": back[0]["source"] if back else None,
              "layout": src, "version": CARD_VERSION}
+    with open(os.path.join(model_dir, "card.json"), "w", encoding="utf-8") as f:
+        json.dump(scene, f, indent=1)
+    return scene
+
+
+# ------------------------------------------------------------------------------------------------ dress-up skin backgrounds
+# A dress-up skin (girl/SpineSuit.txt) with a BgPrefab "SpineBg/GirlNN_2daXXXX" shows a background prefab of spinebg.u
+# behind it (girlconfig.lua GirlConfig:SetSpineBg): the prefab is put under the Spine's own transform at (0, 0), so its
+# units are the Spine's world units. Its tree: Bg/BackCard and Bg/BackCard2 (UI Images, sorted 10 and 3 under the
+# Spine), Bg/BackEff (effects 5 under the Spine) and Bg/FrontEff (20 over it); some prefabs keep more effects under
+# BackCard or Bg. The skeleton is drawn at SkeletonData scale 0.01 (as the titles, SPINE_RECT note), so one prefab unit
+# is 100 skeleton units [INFER]. The scene frame is the first BackCard picture.
+SKIN_BG_BUNDLE = "spinebg.u"
+SKIN_UNIT = 100.0
+
+
+def _skin_group(names):
+    """Particles under a BackEff or BackCard transform, or in a transform named Back, draw behind the Spine."""
+    return "back" if any(n in ("BackEff", "Back") or n.startswith("BackCard") for n in names[1:]) else "front"
+
+
+def skin_background(bundles, key):
+    """(root name, [(bundle, sprite name, x, y, w, h)]) of a dress-up skin's background prefab, in skeleton units with
+    y up and (0, 0) the Spine's origin; None when the skin has none. Inactive parts are left out."""
+    import struct
+    import UnityPy
+    path = picture_bundle(bundles, SKIN_BG_BUNDLE)
+    if not path:
+        return None
+    girl, suit = key.split("/")
+    want = "prefabs/spinebg/%s_%s.prefab" % (girl, suit)
+    env = UnityPy.load(path)
+    objs = {o.path_id: o for o in env.objects}
+    root, deps = None, []
+    for o in env.objects:
+        if o.type.name == "AssetBundle":
+            a = o.read()
+            deps = [d for d in a.m_Dependencies if d.startswith(("l2dbg/", "bg/"))]
+            for k, v in a.m_Container:
+                if k.lower().replace(" .prefab", ".prefab").endswith(want):
+                    root = v.asset.path_id
+    if root is None:
+        return None
+    ext = [e.path.lower() for e in next(iter(objs.values())).assets_file.externals]
+    cabs = {}
+    for dep in deps:
+        p = picture_bundle(bundles, dep)
+        if not p:
+            continue
+        for f in UnityPy.load(p).files.values():
+            for inner in getattr(f, "files", {}):
+                cabs["archive:/%s/%s" % (inner.lower(), inner.lower())] = dep
+
+    def sprite_name(dep, pid):
+        for o in UnityPy.load(picture_bundle(bundles, dep)).objects:
+            if o.path_id == pid and o.type.name == "Sprite":
+                return o.read().m_Name
+        return None
+
+    def rect(go):
+        for c in go["m_Component"]:
+            o = objs.get(c["component"]["m_PathID"])
+            if o and o.type.name in ("RectTransform", "Transform"):
+                return o.read_typetree()
+
+    pics = []
+
+    def walk(go, x, y, s):
+        t = rect(go)
+        if not go["m_IsActive"] or t is None:
+            return
+        p = t.get("m_AnchoredPosition") or t["m_LocalPosition"]
+        x, y = x + p["x"] * s, y + p["y"] * s
+        s = s * t["m_LocalScale"]["x"]
+        if go["m_Name"].startswith("BackCard") and t.get("m_SizeDelta"):
+            for c in go["m_Component"]:
+                co = objs.get(c["component"]["m_PathID"])
+                if co and co.type.name == "MonoBehaviour":
+                    b = co.get_raw_data()
+                    if len(b) < 80:
+                        continue
+                    fid, pid = struct.unpack_from("<iq", b, 68)     # UI Image m_Sprite (as _card_prefab_pictures)
+                    dep = cabs.get(ext[fid - 1]) if pid and 1 <= fid <= len(ext) else None
+                    if dep:
+                        w, h = t["m_SizeDelta"]["x"] * s, t["m_SizeDelta"]["y"] * s
+                        pics.append((dep, sprite_name(dep, pid), x * SKIN_UNIT, y * SKIN_UNIT, w * SKIN_UNIT, h * SKIN_UNIT))
+                        break
+        for ch in t["m_Children"]:
+            walk(objs[objs[ch["m_PathID"]].read_typetree()["m_GameObject"]["m_PathID"]].read_typetree(), x, y, s)
+
+    top = objs[root].read_typetree()
+    walk(top, 0.0, 0.0, 1.0)
+    return top["m_Name"], pics
+
+
+def extract_skin_scene(bundles, key, model_dir):
+    """Write card.json (same shape as an animated card's), its pictures (card-bg.png, card-back-N.png) and
+    particles.json into the Spine model's folder when the dress-up skin has a background prefab; returns the scene or
+    None."""
+    import unity_particles
+    import unity_spine
+    found = skin_background(bundles, key)
+    if not found:
+        return None
+    root_name, pics = found
+    with open(os.path.join(model_dir, "extract.json"), encoding="utf-8") as f:
+        rep = json.load(f)
+    if pics:
+        cx, cy, fw, fh = pics[0][2], pics[0][3], pics[0][4], pics[0][5]
+    else:   # effects only: frame the skeleton
+        with open(os.path.join(model_dir, rep["skeleton"]), encoding="utf-8") as f:
+            sk = json.load(f).get("skeleton", {})
+        size = rep.get("size") or [None, None]
+        fw, fh = size[0] or 1000.0, size[1] or 1000.0       # a skeleton without width or height: a 1000-unit box
+        cx, cy = (sk.get("x") or -fw / 2) + fw / 2, (sk.get("y") or -fh / 2) + fh / 2
+    back = []
+    for i, (dep, sprite, x, y, w, h) in enumerate(pics):
+        name = "card-bg.png" if i == 0 else "card-back-%d.png" % i
+        unity_spine.picture(picture_bundle(bundles, dep), os.path.join(model_dir, name), sprite)
+        back.append({"file": name, "x": round(x - cx, 2), "y": round(y - cy, 2), "w": round(w, 2), "h": round(h, 2),
+                     "source": dep})
+    # tree order: BackCard (10 under the Spine) first, then BackCard2 (3 under it) over it
+    scene = {"frame": [round(fw, 2), round(fh, 2)], "back": back, "front": [],
+             "spine": {"key": key, "x": round(-cx, 2), "y": round(-cy, 2), "scale": 1.0, "bones": {}},
+             "background": pics[0][0] if pics else None, "layout": "skin background prefab %s" % root_name.strip(),
+             "version": CARD_VERSION}
+    sp = picture_bundle(bundles, SKIN_BG_BUNDLE)
+    prep = unity_particles.extract(sp[: -len(SKIN_BG_BUNDLE)].rstrip("/\\"), SKIN_BG_BUNDLE, root_name, model_dir,
+                                   unit=SKIN_UNIT, offset=(-cx, -cy), world=SKIN_UNIT, group=_skin_group)
+    if prep["systems"]:
+        scene["particles"] = "particles.json"
+    if not back and not prep["systems"]:
+        return None
     with open(os.path.join(model_dir, "card.json"), "w", encoding="utf-8") as f:
         json.dump(scene, f, indent=1)
     return scene

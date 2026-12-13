@@ -1061,7 +1061,8 @@ export class Animation {
         if (si === undefined) continue;
         for (const [an, keys] of Object.entries(atts)) {
           const att = data.attachments[si][an];
-          if (att && (att.type === "mesh" || att.type === "path")) this.late.push(deformTimeline(keys, si, att));
+          // every attachment with a vertex list takes deform keys: clipping masks too (eyes that close in a blink)
+          if (att && att.deformLength) this.late.push(deformTimeline(keys, si, att));
         }
       }
     }

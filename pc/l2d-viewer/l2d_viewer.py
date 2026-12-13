@@ -408,15 +408,28 @@ def ensure_spine(args, key, fmt, force=False):
             shutil.rmtree(out, ignore_errors=True)
             os.makedirs(os.path.dirname(out), exist_ok=True)
             os.replace(tmp, out)
-        # an animated card's background scene (spine_catalog.extract_card_scene); "card.none" = no background
-        card = os.path.join(out, "card.json")
+        # the background scene of an animated card (spine_catalog.extract_card_scene) or of a dress-up skin
+        # (extract_skin_scene); "card.none" (holding CARD_VERSION) = no background
+        card, none = os.path.join(out, "card.json"), os.path.join(out, "card.none")
         try:
             current = load_json(card).get("version") == spine_catalog.CARD_VERSION
         except (OSError, ValueError):
             current = False
-        if not current and not os.path.isfile(os.path.join(out, "card.none")):
-            if spine_catalog.extract_card_scene(bundle_roots(args), key, out) is None:
-                open(os.path.join(out, "card.none"), "w").close()
+        try:
+            with open(none, encoding="utf-8") as f:
+                current = current or f.read().strip() == str(spine_catalog.CARD_VERSION)
+        except OSError:
+            pass
+        if not current:
+            roots = bundle_roots(args)
+            if (spine_catalog.extract_card_scene(roots, key, out) is None
+                    and spine_catalog.extract_skin_scene(roots, key, out) is None):
+                with open(none, "w", encoding="utf-8") as f:
+                    f.write(str(spine_catalog.CARD_VERSION))
+                if os.path.isfile(card):        # an older scene that no longer resolves: not shown any more
+                    os.remove(card)
+            elif os.path.isfile(none):
+                os.remove(none)
     return out
 
 
@@ -456,12 +469,20 @@ def spine_payload(args, key, d):
         return out
     names = sorted(rep["animations"])
     first = [n for n in names if re.search(r"stand|idle", n, re.I)] or names[:1]
+    beh = spine_behaviour(first[:1])
+    if getattr(args, "tables", None):
+        # a dress-up skin's touches and idle come from the same tables as Live2D (catalog.behaviour, spine=True)
+        tb = catalog.behaviour(key, {"motions": names}, None, args.tables, spine=True)
+        if tb["actions"]:
+            beh = tb
     out = {"key": key, "format": "spine", "base": "/models/" + key + "/", "spine": rep, "extract": rep,
-           "behaviour": spine_behaviour(first[:1])}
-    if os.path.isfile(os.path.join(d, "card.json")):          # an animated card: its background and place
+           "behaviour": beh}
+    if os.path.isfile(os.path.join(d, "card.json")):          # an animated card or a skin: its background and place
         scene = load_json(os.path.join(d, "card.json"))
         for im in scene["back"] + scene["front"]:
             im["url"] = "/models/" + key + "/" + im["file"]
+        if scene.get("particles"):
+            scene["particlesUrl"] = "/models/" + key + "/" + scene["particles"]
         out["scene"] = scene
     return out
 
@@ -806,8 +827,23 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json(404, {"error": "not found"})
 
 
+def start_usage(args):
+    """Make the unused-model list (usage.py) in the background: a few minutes, once per game folder."""
+    def run():
+        try:
+            import usage
+            cat = catalog.build(bundle_roots(args), args.cache, args.tables)
+            setting = os.path.join(args.bundles, "setting.u") if args.bundles else None
+            usage.make(cat["models"], bundle_roots(args), setting, args.cache,
+                       log=lambda s: print(s, flush=True))
+        except Exception as e:          # the list works without the marks
+            print("usage: not made: %s" % e, file=sys.stderr, flush=True)
+    threading.Thread(target=run, daemon=True).start()
+
+
 def cmd_serve(args):
     Handler.args = args
+    start_usage(args)
     msg = runtime_help(args.core, args.framework)
     if msg:
         print("note: the Live2D runtime is not complete, models will not draw.\n" + msg, file=sys.stderr, flush=True)
@@ -827,7 +863,7 @@ def cmd_list(args):
     rows = cat["models"]
     if args.girl:
         g = args.girl if args.girl.startswith("girl") else "girl%02d" % int(args.girl)
-        rows = [r for r in rows if r["girl"] == g]
+        rows = [r for r in rows if g in (r["girl"], r.get("group"))]
     if args.find:
         t = args.find.lower()
         rows = [r for r in rows if t in json.dumps(r, ensure_ascii=False).lower()]

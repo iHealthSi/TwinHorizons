@@ -178,13 +178,15 @@ class RealData(unittest.TestCase):
         rep = unity_rig.extract(os.path.join(DATA, *spine_catalog.RIGS["title/oldlogin"].split("/")), self.out,
                                 (os.path.join(DATA, *bd[0].split("/")),) + bd[1:])
         self.assertTrue(rep["backdrop"])
-        self.assertEqual(rep["hiddenPrefabRoots"], 8)          # the loose girl prefabs, twice each
+        self.assertGreater(rep["renderers"], 60)                # the four girls (sprites from first_other.u in this build)
         with open(os.path.join(self.out, "rig.json"), encoding="utf-8") as f:
             rig = json.load(f)
-        roots = [n["name"] for n in rig["nodes"] if n["parent"] < 0 and n["active"]]
-        self.assertEqual(roots, ["Login_Effect"])
         r0 = rig["renderers"][0]
-        self.assertEqual((rig["nodes"][r0["node"]]["name"], r0["order"]), ("Login_Effect", 0))
+        self.assertEqual((rig["nodes"][r0["node"]]["name"], r0["order"]), ("Login_Effect", 0))     # the backdrop, behind
+        self.assertTrue(all(os.path.isfile(os.path.join(self.out, p)) for p in rig["pages"]))
+        # all five title screens are listed
+        titles = [r["key"] for r in spine_catalog.models(DATA, self.out, "", {}) if r["girl"] == "title"]
+        self.assertEqual(sorted(titles), ["title/hall", "title/oldlogin", "title/shards", "title/sky", "title/snow"])
         self.assertTrue(os.path.isfile(os.path.join(self.out, "backdrop.png")))
         sc = spine_catalog.rig_title_scene(DATA, "title/oldlogin", self.out)
         self.assertEqual(sc["frame"], [1560.0, 720.0])
@@ -221,6 +223,53 @@ class RealData(unittest.TestCase):
         self.assertEqual([p[6] for p in three], [0, 5, 9])
         self.assertLess(three[2][3], 1080)
         self.assertEqual(spine_catalog.card_pictures(DATA, "girl1002/2da01"), [])
+
+    def test_list_arrangement(self):
+        # English names, merged characters, sections, sketches under their girl, props, no title-girl duplicates
+        import game_data
+        tables = game_data.materialize(DATA, os.path.join(self.out, "tables"))
+        c = catalog.build(DATA, self.out, tables)
+        g = {x["girl"]: x for x in c["girls"]}
+        self.assertEqual(g["girl101"]["name"], "Kiriko")                 # BoyName, not the code "tongzi"
+        self.assertNotIn("girl117", g)                                   # Cecilia is shown with Allocer
+        self.assertEqual(g["girl113"]["count"], 2)
+        self.assertEqual({x["section"] for x in c["girls"] if x["girl"] in ("girl27", "girl201")}, {"custom"})
+        self.assertEqual(g["title"]["section"], "title")
+        self.assertEqual(g["props"]["section"], "props")
+        m = {x["key"]: x for x in c["models"]}
+        self.assertEqual((m["girl304/2da09"]["group"], m["girl304/2da09"]["name"]), ("girl09", "Sketch"))
+        self.assertEqual(m["girl301/2da01"]["group"], "props")
+        self.assertFalse(any(k.startswith("girl1002/") for k in m))       # each title screen shows them
+
+    def test_spine_skin_touches(self):
+        # a dress-up skin reacts to touch from the same tables as Live2D: own rows only, regions x100 (skeleton units)
+        import game_data
+        tables = game_data.materialize(DATA, os.path.join(self.out, "tables"))
+        clips = ["Mgirl02_heilian", "Mgirl02_motou", "Mgirl02_stand"]
+        b = catalog.behaviour("girl02/2da3017", {"motions": clips}, None, tables, spine=True)
+        body = next(a for a in b["actions"] if a["action"] == "touchotherpine3017")
+        self.assertEqual(body["release"][0][0]["clip"], "Mgirl02_heilian")
+        self.assertTrue(all(-700 < v < 600 for v in body["region"]))     # inside the skeleton box
+        self.assertEqual(b["look"], [])
+        # the title girls (2da01) are not skins: no rows
+        t = catalog.behaviour("girl201/2da01", {"motions": ["stand"]}, None, tables, spine=True)
+        self.assertEqual(t["actions"], [])
+
+    def test_skin_background(self):
+        # the rain skin: one picture behind her, Bg (x 1.2, scale 0.175) / BackCard (17.9, 216 x 108 at 0.6), x100
+        root, pics = spine_catalog.skin_background(DATA, "girl02/2da3017")
+        self.assertEqual(root, "Girl02_2da3017")
+        self.assertEqual([p[0] for p in pics], ["bg/bg_main_nurse02_png.u"])
+        x, y, w, h = pics[0][2:]
+        self.assertAlmostEqual(w, 2268.0, delta=1)
+        self.assertAlmostEqual(h, 1134.0, delta=1)
+        self.assertAlmostEqual(x, 433.25, delta=1)
+        # two pictures in tree order: BackCard (10 under the Spine) first, BackCard2 (3 under it) second
+        _, two = spine_catalog.skin_background(DATA, "girl06/2da7001")
+        self.assertEqual([p[0] for p in two], ["l2dbg/bg_spine_girl067001_2_png.u", "l2dbg/bg_spine_girl067001_1_png.u"])
+        self.assertIsNone(spine_catalog.skin_background(DATA, "girl02/2da5001"))   # no BgPrefab: no background in game
+        self.assertEqual(spine_catalog._skin_group(["rain", "E_girl02_card3017", "BackEff", "Bg", "Girl02_2da3017"]), "back")
+        self.assertEqual(spine_catalog._skin_group(["XX (7)", "e_girl05_2da7001_scale", "FrontEff", "Bg", "Girl05_2da7001"]), "front")
 
     def test_card_layout(self):
         x, y, s, src = spine_catalog.card_layout("girl08/2da3022", 1900)

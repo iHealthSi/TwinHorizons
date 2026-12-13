@@ -38,32 +38,58 @@ async function loadCatalog() {
   $("#count").textContent = state.catalog.models.length + " models, " + state.catalog.girls.length + " characters";
   renderList();
   refreshSettings();                         // first-run offer, and progress of an unpack already running
+  if (!state.catalog.usage) pollUsage();
+  openFromHash();
+}
+
+// a link (#girl02/l2d33) can name a model the list now shows under another entry (a merged copy) or not at all
+function openFromHash() {
   const want = decodeURIComponent(location.hash.slice(1));
-  if (want && state.catalog.models.some((m) => m.key === want)) openModel(want);
+  if (!want || want === state.key || !state.catalog) return;
+  const [girl, suit] = want.split("/");
+  const m = state.catalog.models.find((x) => x.key === want) ||
+    state.catalog.models.find((x) => x.girl === girl && (x.also || []).includes(suit));
+  if (m) { if (m.key !== state.key) openModel(m.key); }
+  else $("#empty").textContent = want + " is not in the list (it is a copy of another entry or not a model). Pick one on the left.";
+}
+
+// the server makes the "Unused" marks in the background on its first start (usage.py, a few minutes): take them over
+// when they are ready, keep everything else of the list as it is
+async function pollUsage() {
+  await new Promise((r) => setTimeout(r, 20000));
+  let c;
+  try { c = await (await fetch("/api/catalog")).json(); } catch (e) { return pollUsage(); }
+  if (!c.usage) return pollUsage();
+  const un = new Set(c.models.filter((m) => m.unused).map((m) => m.key));
+  for (const m of state.catalog.models) m.unused = un.has(m.key);
+  state.catalog.usage = true;
+  renderList();
 }
 
 function badge(m) {
-  const spine = m.format === "spine" ? '<span class="badge sp">Spine</span>' : m.format === "rig" ? '<span class="badge sp">Sprites</span>' : "";
+  // "Unused": nothing in the game loads it (usage.py: no table, prefab or card refers to it)
+  const spine = (m.format === "spine" ? '<span class="badge sp">Spine</span>' : m.format === "rig" ? '<span class="badge sp">Sprites</span>' : "") +
+    (m.unused ? '<span class="badge un" title="No game table, screen or card loads this model">Unused</span>' : "");
   if (m.kind === "Live2D card") return '<span class="badge l2d">Live2D card</span>';
   if (m.kind === "Animated card") return '<span class="badge l2d">Animated card</span>' + spine;
   if (m.kind === "Dress-up skin") return '<span class="badge skin">Dress-up</span>' + spine;
   return spine;
 }
 
-// Playable girls are girl01-girl99 (3 or more models each; custom Neptune, girl27, has 2); the other characters,
-// girl101 and up, have 1 or 2 models. Title screens first, then the two sections, each in catalog order.
-const isMainGirl = (g) => Number(g.girl.slice(4)) < 100;
+// Sections (catalog.section_of): title screens, the original playable girls (girl01-girl99), custom girls (Neptune,
+// the Railgun collab), the other characters (girl101 and up) and props of event screens; each in catalog order.
+// A model sits in its group (m.group), which is its bundle folder unless the catalog files it elsewhere.
+const SECTIONS = [["title", "Title screens"], ["main", "Girls"], ["custom", "Custom girls"],
+                  ["other", "Other characters"], ["props", "Props and UI animations"]];
 
 function renderList() {
   const q = $("#search").value.trim().toLowerCase();
   const side = $("#side");
   side.innerHTML = "";
-  const sections = [["Title screens", state.catalog.girls.filter((g) => g.girl === "title")],
-                    ["Girls", state.catalog.girls.filter(isMainGirl)],
-                    ["Other characters", state.catalog.girls.filter((g) => g.girl !== "title" && !isMainGirl(g))]];
+  const sections = SECTIONS.map(([id, title]) => [title, state.catalog.girls.filter((g) => (g.section || "other") === id)]);
   for (const [title, girls] of sections) {
-    const shown = girls.map((g) => [g, state.catalog.models.filter((m) => m.girl === g.girl &&
-      (!q || [m.key, m.name, m.outfit, m.girlName, m.card, m.kind].join(" ").toLowerCase().includes(q)))])
+    const shown = girls.map((g) => [g, state.catalog.models.filter((m) => (m.group || m.girl) === g.girl &&
+      (!q || [m.key, m.name, m.outfit, m.girlName, m.card, m.kind, m.unused ? "unused" : ""].join(" ").toLowerCase().includes(q)))])
       .filter(([, ms]) => ms.length);
     if (!shown.length) continue;
     const h = document.createElement("div");
@@ -78,23 +104,22 @@ function renderGirl(side, g, ms, q) {
   const d = document.createElement("details");
   d.className = "girl";
   d.open = !!q || ms.some((m) => m.key === state.key);
-  d.innerHTML = `<summary><span>${esc(g.name)} <span class="n">${g.girl}</span></span><span class="n">${ms.length}</span></summary>`;
+  const folder = /^girl\d+$/.test(g.girl) ? g.girl : "";
+  d.innerHTML = `<summary><span>${esc(g.name)} <span class="n">${folder}</span></span><span class="n">${ms.length}</span></summary>`;
   for (const m of ms) {
     const row = document.createElement("div");
     row.className = "m" + (m.key === state.key ? " on" : "");
     row.dataset.key = m.key;
-    row.innerHTML = (m.thumb ? `<img loading="lazy" src="/api/thumb/${m.key}" alt="">` : '<div class="ph"></div>') +
-      `<div class="t"><b>${esc(m.name)}</b><span>${esc(m.suit)}${badge(m)}</span></div>`;
+    row.innerHTML = (m.thumb ? `<img loading="lazy" src="/api/thumb/${m.key}${m.thumbV ? "?v=" + m.thumbV : ""}" alt="">` : '<div class="ph"></div>') +
+      `<div class="t"><b>${esc(m.name)}</b><span>${esc((m.group && m.group !== m.girl ? m.girl + "/" : "") + m.suit +
+        (m.also ? " · " + m.also.join(" · ") : ""))}${badge(m)}</span></div>`;
     row.onclick = () => openModel(m.key);
     d.appendChild(row);
   }
   side.appendChild(d);
 }
 $("#search").oninput = renderList;
-window.addEventListener("hashchange", () => {
-  const want = decodeURIComponent(location.hash.slice(1));
-  if (want && want !== state.key && state.catalog && state.catalog.models.some((m) => m.key === want)) openModel(want);
-});
+window.addEventListener("hashchange", openFromHash);
 
 function esc(s) { return String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
 
@@ -106,8 +131,14 @@ async function openModel(key, keepLayers = false) {
   const meta = state.catalog.models.find((m) => m.key === key);
   $("#empty").textContent = "Extracting " + key + " ...";
   $("#empty").style.display = "grid";
-  const r = await fetch("/api/model/" + key);
-  const info = await r.json();
+  let r, info;
+  try {
+    r = await fetch("/api/model/" + key);
+    info = await r.json();
+  } catch (e) {                                        // the server stopped or restarted meanwhile: say so, never hang
+    if (state.key === key) $("#empty").textContent = "Could not load " + key + " (" + (e && e.message || e) + "). Pick it again.";
+    return;
+  }
   if (state.key !== key) return;                       // another model was picked meanwhile
   if (!r.ok) { $("#empty").textContent = "Error: " + info.error; return; }
   resize();
@@ -150,6 +181,7 @@ async function openModel(key, keepLayers = false) {
   document.body.classList.toggle("haslogo", !!(model.images && model.images.some((im) => im.logo)));
   document.body.classList.toggle("hasfx", !!model.particles);
   document.body.classList.toggle("hasaspect", hasAspect(model));
+  document.body.classList.toggle("hastouch", !!(state.beh.actions && state.beh.actions.length));
   if (hasAspect(model)) model.setAspect(Number($("#optAspect").value));
   // a patch switch reloads the same model with other textures or clips: the drawable ids stay, so the layer choices do
   state.userHidden = keep ? keep.hidden : new Set(model.defaultHidden || []);
@@ -293,6 +325,14 @@ function toModel(ev) {
   return { x, y };
 }
 
+// a touch region in view units: a Spine skin's regions are in skeleton units (catalog.behaviour, spine=True), and its
+// skeleton may sit in a scene (card or skin background) with its own place and scale
+function regionBox(a) {
+  const r = a.region, m = state.model, sk = m && isSpine(m) && m.skel;
+  if (!sk || !Array.isArray(r)) return r;
+  return [r[0] * sk.scaleX + sk.x, r[1] * sk.scaleX + sk.x, r[2] * sk.scaleY + sk.y, r[3] * sk.scaleY + sk.y];
+}
+
 function actionAt(p, kinds) {
   const driving = $("#optDriving").checked, lock = Number($("#optLock").value);
   for (const a of state.beh.actions) {
@@ -301,7 +341,7 @@ function actionAt(p, kinds) {
     if (a.lockLevel > lock) continue;
     if (!kinds.includes(a.eventType)) continue;
     if (a.region.drawable) { if (onDrawable(a.region.drawable, p)) return a; continue; }
-    const [x0, x1, y0, y1] = a.region;
+    const [x0, x1, y0, y1] = regionBox(a);
     if (p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1) return a;
   }
   return null;
@@ -371,7 +411,7 @@ canvas.addEventListener("pointermove", (ev) => {
   // dragEvent [dir, parameter, factor, back]: the drag moves one parameter (skirt, ribbon) and it springs back
   // on release. The game's exact maths is C# (DragEvent.BlendValue): here 0.3 model units of drag x factor = full
   // range [INFER].
-  if (P.dragging && P.drag.dragParam) {
+  if (P.dragging && P.drag.dragParam && state.model && state.model.core) {
     const dp = P.drag.dragParam, q = toModel(ev), m = state.model;
     const dx = q.x - P.p.x, dy = q.y - P.p.y;
     const dir = dp.dir.toLowerCase().replace("only", "");
@@ -481,7 +521,7 @@ function drawAreas() {
   ctx.font = Math.round(11 * (window.devicePixelRatio || 1)) + "px system-ui";
   for (const a of state.beh.actions) {
     if (a.driving !== driving) continue;
-    const box = a.region.drawable ? drawableBox(a.region.drawable) : a.region;
+    const box = a.region.drawable ? drawableBox(a.region.drawable) : regionBox(a);
     if (!box) continue;
     const [x0, x1, y0, y1] = box;
     const X = (x0 - v.x0) * sx, Y = (v.y1 - y1) * sy, W = (x1 - x0) * sx, H = (y1 - y0) * sy;
@@ -631,17 +671,20 @@ $("#btnShot").onclick = () => {
 };
 $("#btnZip").onclick = () => { if (state.key) location.href = "/api/zip/" + state.key; };
 
-async function saveThumb(key) {
+async function saveThumb(key, tries = 0) {
   // only for the model still on screen (a fast switch must not save model A's picture as model B's)
   if (key !== state.key || !state.model || state.model !== state.loadedFor?.model || state.loadedFor.key !== key) return;
   const m = state.catalog.models.find((x) => x.key === key);
-  if (!m || m.thumb) return;
+  if (!m) return;
+  // the canvas keeps its last frame: a hidden window draws nothing, so that frame may still be the previous model.
+  // Save only from a frame of this model; every open saves the thumbnail again, so an old wrong one heals.
+  if (state.drawnFor !== key || document.hidden) { if (tries < 20) setTimeout(() => saveThumb(key, tries + 1), 1000); return; }
   const c = document.createElement("canvas"), size = 96, f = state.fit;
   // head-and-shoulders crop: top 45 % of the fitted box
   const url = contentPng(0.25);
   if (!url) return;
   const r = await fetch("/api/thumb/" + state.key, { method: "POST", body: url });
-  if (r.ok) { m.thumb = true; renderList(); }
+  if (r.ok) { m.thumb = true; m.thumbV = Date.now(); renderList(); }
 }
 
 $("#btnExport").onclick = async () => {
@@ -871,6 +914,7 @@ function frame(now) {
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
     m.draw(state.view, canvas.width, canvas.height, null);
+    state.drawnFor = state.loadedFor && state.loadedFor.model === m ? state.loadedFor.key : null;
     drawAreas();
     const el = state.cur ? (state.t - state.curStart) : 0;
     $("#status").innerHTML = `<span class="clip">${esc(state.cur || "")} ${el.toFixed(1)} / ${state.curDur.toFixed(1)} s</span>` +

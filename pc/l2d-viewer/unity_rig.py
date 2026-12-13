@@ -24,7 +24,7 @@ import struct
 import sys
 import zlib
 
-VERSION = 4   # 4: l2d_viewer also writes scene.json for rig titles (spine_catalog.rig_title_scene)
+VERSION = 5   # 5: a stub bundle takes its sprites from its dependencies; a backdrop without its root gets one
 ATTR_SIZE = {1: 3, 2: 4, 3: 3, 4: 3}       # Transform binding attribute -> curve count
 ATTR_NAME = {1: "pos", 2: "rot", 3: "scale", 4: "euler"}
 
@@ -172,7 +172,13 @@ def add_backdrop(rep, page, node_name, size):
     units, centred, order 0 (behind every girl part: their orders start at 1). Returns True when the root exists."""
     node = next((i for i, n in enumerate(rep["nodes"]) if n["name"] == node_name and n["parent"] < 0), None)
     if node is None:
-        return False
+        # this game build's old title keeps only the girls (their roots at the scene origin, where Login_Effect was):
+        # the backdrop gets a root of its own at the origin
+        if not rep["nodes"]:
+            return False
+        rep["nodes"].append({"name": node_name, "parent": -1, "active": True, "p": [0.0, 0.0, 0.0],
+                             "q": [0.0, 0.0, 0.0, 1.0], "s": [1.0, 1.0, 1.0]})
+        node = len(rep["nodes"]) - 1
     hw, hh = size[0] / 2.0, size[1] / 2.0
     rep["sprites"].append({"name": "backdrop", "page": page, "ppu": 100.0, "v": [-hw, -hh, hw, -hh, hw, hh, -hw, hh],
                            "uv": [0, 0, 1, 0, 1, 1, 0, 1], "i": [0, 1, 2, 0, 2, 3], "w": [], "b": [], "bind": []})
@@ -181,6 +187,25 @@ def add_backdrop(rep, page, node_name, size):
                                 "bones": None})
     rep["pages"] = sorted(set(rep["pages"]) | {page})
     return True
+
+
+def _dependencies(env, bundle):
+    """Paths of the bundles a bundle depends on (AssetBundle m_Dependencies, relative to the data folder's top: the
+    bundle's folder or one of its parents) that exist."""
+    deps = []
+    for o in env.objects:
+        if o.type.name == "AssetBundle":
+            deps = list(o.read().m_Dependencies)
+    out = []
+    for rel in deps:
+        d = os.path.dirname(os.path.abspath(bundle))
+        for _ in range(3):
+            p = os.path.join(d, *rel.split("/"))
+            if os.path.isfile(p):
+                out.append(p)
+                break
+            d = os.path.dirname(d)
+    return out
 
 
 def extract(bundle, out_dir, backdrop=None):
@@ -193,6 +218,22 @@ def extract(bundle, out_dir, backdrop=None):
         kinds.setdefault(o.type.name, []).append(o)
     if "SpriteRenderer" not in kinds or "Transform" not in kinds:
         raise NotRig("no sprite renderer")
+    keep = []
+    if "Sprite" not in kinds:
+        # the old title in this game build: the scene is here, its sprites, textures and clips are in the bundles it
+        # depends on (first_other.u, first_ctrl.u at the data folder's top). Take only those objects from them.
+        used = {o.read_typetree()["m_Sprite"]["m_PathID"] for o in kinds["SpriteRenderer"]}
+        for dep in _dependencies(env, bundle):
+            denv = UnityPy.load(dep)
+            keep.append(denv)
+            for o in denv.objects:
+                n = o.type.name
+                if n in ("Texture2D", "AnimationClip", "AnimatorController") or n == "Sprite" and o.path_id in used:
+                    objs.setdefault(o.path_id, o)
+                    if n == "Sprite":
+                        kinds.setdefault("Sprite", []).append(o)
+    if "Sprite" not in kinds:
+        raise NotRig("the bundle holds no sprites, and the bundles it depends on are missing")
     os.makedirs(out_dir, exist_ok=True)
 
     # transforms (index = node id) and their GameObjects

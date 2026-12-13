@@ -120,6 +120,18 @@ function skeleton(json) { return new Skeleton(new SkeletonData(json, atlas)); }
   check("rotated region: image top-left at the page's (u, v2)", near(r.uvs[2], tu.u) && near(r.uvs[3], tu.v2));
 }
 
+{ // deform keys on a clipping mask move its polygon (eye masks that close for a blink, girl02/2da5001)
+  const json = { skeleton: { spine: "3.8.86" }, bones: [{ name: "root" }],
+    slots: [{ name: "clip", bone: "root", attachment: "c" }, { name: "s1", bone: "root" }],
+    skins: [{ name: "default", attachments: { clip: { c: { type: "clipping", end: "s1", vertexCount: 3, vertices: [0, 0, 10, 0, 0, 10] } } } }],
+    animations: { blink: { deform: { default: { clip: { c: [{ time: 0 }, { time: 1, offset: 5, vertices: [-8] }] } } } } } };
+  const d = new SkeletonData(json, atlas), s = new Skeleton(d), an = new Animation("blink", json.animations.blink, d);
+  s.setupPose(); an.apply(s, 1, 1); s.updateWorld();
+  const out = new Float32Array(6);
+  computeWorldVertices(s, s.slots[0], s.slots[0].attachment, 0, 6, out, 0, 2);
+  check("deform key moves a clipping mask vertex", near(out[5], 2), out[5]);
+}
+
 { // atlas regions packed turned 180 and 270 degrees: a mesh corner lands where the turn puts it
   const at = parseAtlas(`
 p.png
