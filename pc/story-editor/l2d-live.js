@@ -67,7 +67,11 @@ class Model extends CubismUserModel {
     this.cur = null; this.curStart = 0; this.curDur = 0;
     this.time = 0;
     this.targets = new Set();
+    this.mvp = new CubismMatrix44();   // reused by every draw
+    this.mvpArr = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
   }
+
+  shown() { for (const c of this.targets) if (c.isConnected) return true; return false; }
 
   applyPartStart() {
     const model = this.getModel();
@@ -115,8 +119,9 @@ class Model extends CubismUserModel {
     const { gl } = sharedGl();
     const sx = 2 / (view.x1 - view.x0), sy = 2 / (view.y1 - view.y0);
     const tx = -(view.x1 + view.x0) / (view.x1 - view.x0), ty = -(view.y1 + view.y0) / (view.y1 - view.y0);
-    const m = new CubismMatrix44();
-    m.setMatrix(new Float32Array([sx, 0, 0, 0, 0, sy, 0, 0, 0, 0, 1, 0, tx, ty, 0, 1]));
+    const m = this.mvp, a = this.mvpArr;
+    a[0] = sx; a[5] = sy; a[12] = tx; a[13] = ty;
+    m.setMatrix(a);
     gl.viewport(0, 0, w, h);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
@@ -129,7 +134,7 @@ class Model extends CubismUserModel {
   // draws the model and copies the picture to every canvas that shows it
   present() {
     const L = this.live;
-    for (const c of [...this.targets]) if (!c.isConnected) this.targets.delete(c);
+    for (const c of this.targets) if (!c.isConnected) this.targets.delete(c);
     if (!this.targets.size) return false;
     this.draw(L.view, L.w, L.h);
     for (const c of this.targets) {
@@ -159,78 +164,93 @@ export async function loadLive(info, fileUrl) {
   startFramework();
   const { gl } = sharedGl();
   const m = new Model();
-  m.loadModel(await fetchBuf(fileUrl("model.moc3")), false);
-  if (!m.getModel()) throw new Error("the runtime could not build the model");
-  if (info.physics) { const pb = await fetchBuf(fileUrl("physics.json")); m.loadPhysics(pb, pb.byteLength); }
-  const core = m.getModel().getModel();
-  const partIds = Array.from(core.parts.ids);
-  // clipping masks: one mask buffer holds 36 mask contexts; with too few the rest draw unclipped
-  const dr = core.drawables, ctx = new Set();
-  for (let i = 0; i < dr.count; i++) if (dr.maskCounts[i] > 0) ctx.add(Array.from(dr.masks[i]).sort((a, b) => a - b).join(","));
-  m.createRenderer(SHARED, SHARED, Math.max(1, Math.ceil(ctx.size / 36)));
-  const r = m.getRenderer();
-  if (typeof r.setClippingMaskBufferSize === "function") r.setClippingMaskBufferSize(1024);
-  r.startUp(gl);
-  r.setIsPremultipliedAlpha(true);
-  r.loadShaders("/shaders/");
-  const textures = [];
-  for (let i = 0; i < info.textures; i++) textures.push(await loadTexture(gl, fileUrl("tex" + i + ".png")));
-  textures.forEach((t, i) => r.bindTexture(i, t));
-  m.textures = textures;
-  // the game's start state: prefab CubismParameter.Value (the saved baseline) and CubismPart.Opacity (every frame)
-  const sv = await (await fetch(fileUrl("start.json"))).json(), idm = CubismFramework.getIdManager(), model = m.getModel();
-  const paramIds = new Set(Array.from(core.parameters.ids));
-  for (const [id, v] of Object.entries(sv.Parameters || {})) if (paramIds.has(id)) model.setParameterValueById(idm.getId(id), v);
-  for (const [id, v] of Object.entries(sv.Parts || {})) { const i = partIds.indexOf(id); if (i >= 0) m.partStart.push([i, v]); }
-  model.saveParameters();
-  m.applyPartStart();
-  for (const [name, file] of Object.entries(info.clips || {})) {
-    const buf = await fetchBuf(fileUrl(file));
-    const json = JSON.parse(new TextDecoder().decode(buf));
-    const mo = m.loadMotion(buf, buf.byteLength, name);
-    if (!mo) continue;
-    mo.setEffectIds([], []);
-    m.motions[name] = mo;
-    m.durations[name] = json.Meta.Duration;
+  let textures = [];
+  try {
+    m.loadModel(await fetchBuf(fileUrl("model.moc3")), false);
+    if (!m.getModel()) throw new Error("the runtime could not build the model");
+    if (info.physics) { const pb = await fetchBuf(fileUrl("physics.json")); m.loadPhysics(pb, pb.byteLength); }
+    const core = m.getModel().getModel();
+    const partIds = Array.from(core.parts.ids);
+    // clipping masks: one mask buffer holds 36 mask contexts; with too few the rest draw unclipped
+    const dr = core.drawables, ctx = new Set();
+    for (let i = 0; i < dr.count; i++) if (dr.maskCounts[i] > 0) ctx.add(Array.from(dr.masks[i]).sort((a, b) => a - b).join(","));
+    m.createRenderer(SHARED, SHARED, Math.max(1, Math.ceil(ctx.size / 36)));
+    const r = m.getRenderer();
+    if (typeof r.setClippingMaskBufferSize === "function") r.setClippingMaskBufferSize(1024);
+    r.startUp(gl);
+    r.setIsPremultipliedAlpha(true);
+    r.loadShaders("/shaders/");
+    const settled = await Promise.allSettled(Array.from({ length: info.textures }, (_, i) => loadTexture(gl, fileUrl("tex" + i + ".png"))));
+    textures = settled.filter(o => o.status === "fulfilled").map(o => o.value);   // kept for the cleanup below
+    const bad = settled.find(o => o.status === "rejected");
+    if (bad) throw bad.reason;
+    textures.forEach((t, i) => r.bindTexture(i, t));
+    m.textures = textures;
+    // the game's start state: prefab CubismParameter.Value (the saved baseline) and CubismPart.Opacity (every frame)
+    const sv = await (await fetch(fileUrl("start.json"))).json(), idm = CubismFramework.getIdManager(), model = m.getModel();
+    const paramIds = new Set(Array.from(core.parameters.ids));
+    for (const [id, v] of Object.entries(sv.Parameters || {})) if (paramIds.has(id)) model.setParameterValueById(idm.getId(id), v);
+    for (const [id, v] of Object.entries(sv.Parts || {})) { const i = partIds.indexOf(id); if (i >= 0) m.partStart.push([i, v]); }
+    model.saveParameters();
+    m.applyPartStart();
+    const clips = Object.entries(info.clips || {});
+    const bufs = await Promise.all(clips.map(([, file]) => fetchBuf(fileUrl(file))));
+    clips.forEach(([name], k) => {
+      const buf = bufs[k];
+      const json = JSON.parse(new TextDecoder().decode(buf));
+      const mo = m.loadMotion(buf, buf.byteLength, name);
+      if (!mo) return;
+      mo.setEffectIds([], []);
+      m.motions[name] = mo;
+      m.durations[name] = json.Meta.Duration;
+    });
+    m.idle = (info.idle || []).map(s => s.filter(o => m.motions[o.clip])).filter(s => s.length);
+    m.setInitialized(true);
+    // the first picture, from the first idle step: the drawn box places the character on the screen
+    m.update(0);
+    for (let i = 0; i < 30; i++) m.update(1 / 30);             // let the hair physics settle
+    const ci = core.canvasinfo, ppu = ci.PixelsPerUnit;
+    const fw = ci.CanvasWidth / ppu, fh = ci.CanvasHeight / ppu, fx0 = -ci.CanvasOriginX / ppu, fy0 = -(ci.CanvasHeight - ci.CanvasOriginY) / ppu;
+    const H0 = Math.min(SHARED, Math.round(ci.CanvasHeight)), W0 = Math.max(1, Math.min(SHARED, Math.round(H0 * fw / fh)));
+    m.draw({ x0: fx0, x1: fx0 + fw, y0: fy0, y1: fy0 + fh }, W0, H0);
+    const box = drawnBox(gl, W0, H0);
+    if (!box) throw new Error("nothing is drawn");
+    // the picture around the drawn box gets a margin so that swinging hair and tails are not cut
+    const mx = (box.x1 - box.x0) * 0.12, my = (box.y1 - box.y0) * 0.08;
+    const ux = fw / W0, uy = fh / H0;                          // model units per pixel
+    const view = { x0: fx0 + (box.x0 - mx) * ux, x1: fx0 + (box.x1 + mx) * ux, y0: fy0 + (box.y0 - my) * uy, y1: fy0 + (box.y1 + my) * uy };
+    const vw = view.x1 - view.x0, vh = view.y1 - view.y0;
+    const scale = Math.min(1, SHARED / (vh / uy), SHARED / (vw / ux));
+    const h = Math.max(2, Math.round(vh / uy * scale)), w = Math.max(2, Math.round(vw / ux * scale));
+    m.live = { view, w, h };
+    live.models.add(m);
+    return {
+      cx: (view.x0 + view.x1) / 2, cy: (view.y0 + view.y1) / 2, bw: vw, bh: vh, w, h,
+      drawn: dr.count, idle: m.idle, model: m,
+      attach(canvas) {
+        canvas.width = w; canvas.height = h;
+        m.targets.add(canvas);
+        m.present();
+        start();
+      },
+      step(dt) { m.update(dt); return m.present(); },
+      shown() { return m.shown(); },
+      dispose() {
+        live.models.delete(m); m.targets.clear();
+        for (const t of textures) gl.deleteTexture(t);
+        try { m.release(); } catch (e) { /* the framework frees what it can */ }
+      },
+    };
+  } catch (e) {
+    // a failed load must not leak GL textures or the runtime model
+    for (const t of textures) gl.deleteTexture(t);
+    try { const r = m.getRenderer(); if (r && typeof r.release === "function") r.release(); } catch (_) { /* best effort */ }
+    try { m.release(); } catch (_) { /* best effort */ }
+    throw e;
   }
-  m.idle = (info.idle || []).map(s => s.filter(o => m.motions[o.clip])).filter(s => s.length);
-  m.setInitialized(true);
-  // the first picture, from the first idle step: the drawn box places the character on the screen
-  m.update(0);
-  for (let i = 0; i < 30; i++) m.update(1 / 30);             // let the hair physics settle
-  const ci = core.canvasinfo, ppu = ci.PixelsPerUnit;
-  const fw = ci.CanvasWidth / ppu, fh = ci.CanvasHeight / ppu, fx0 = -ci.CanvasOriginX / ppu, fy0 = -(ci.CanvasHeight - ci.CanvasOriginY) / ppu;
-  const H0 = Math.min(SHARED, Math.round(ci.CanvasHeight)), W0 = Math.max(1, Math.min(SHARED, Math.round(H0 * fw / fh)));
-  m.draw({ x0: fx0, x1: fx0 + fw, y0: fy0, y1: fy0 + fh }, W0, H0);
-  const box = drawnBox(gl, W0, H0);
-  if (!box) throw new Error("nothing is drawn");
-  // the picture around the drawn box gets a margin so that swinging hair and tails are not cut
-  const mx = (box.x1 - box.x0) * 0.12, my = (box.y1 - box.y0) * 0.08;
-  const ux = fw / W0, uy = fh / H0;                          // model units per pixel
-  const view = { x0: fx0 + (box.x0 - mx) * ux, x1: fx0 + (box.x1 + mx) * ux, y0: fy0 + (box.y0 - my) * uy, y1: fy0 + (box.y1 + my) * uy };
-  const vw = view.x1 - view.x0, vh = view.y1 - view.y0;
-  const scale = Math.min(1, SHARED / (vh / uy), SHARED / (vw / ux));
-  const h = Math.max(2, Math.round(vh / uy * scale)), w = Math.max(2, Math.round(vw / ux * scale));
-  m.live = { view, w, h };
-  live.models.add(m);
-  return {
-    cx: (view.x0 + view.x1) / 2, cy: (view.y0 + view.y1) / 2, bw: vw, bh: vh, w, h,
-    drawn: dr.count, idle: m.idle, model: m,
-    attach(canvas) {
-      canvas.width = w; canvas.height = h;
-      m.targets.add(canvas);
-      m.present();
-      start();
-    },
-    step(dt) { m.update(dt); return m.present(); },
-    shown() { return [...m.targets].some(c => c.isConnected); },
-    dispose() {
-      live.models.delete(m); m.targets.clear();
-      for (const t of textures) gl.deleteTexture(t);
-      try { m.release(); } catch (e) { /* the framework frees what it can */ }
-    },
-  };
 }
+
+function anyShown() { for (const m of live.models) if (m.shown()) return true; return false; }
 
 function frame(now) {
   const dt = Math.min(0.1, (now - live.last) / 1000);
@@ -239,12 +259,12 @@ function frame(now) {
   let any = false;
   if (!document.hidden && !live.paused) {
     for (const m of live.models) {
-      if (![...m.targets].some(c => c.isConnected)) continue;
+      if (!m.shown()) continue;
       m.update(dt);
       any = m.present() || any;
     }
   } else any = true;
-  if (any || [...live.models].some(m => [...m.targets].some(c => c.isConnected))) requestAnimationFrame(frame);
+  if (any || anyShown()) requestAnimationFrame(frame);
   else live.running = false;
 }
 

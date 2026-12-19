@@ -16,7 +16,7 @@ push and wipe stop the game first and always back the phone's save up to the PC 
 Saves on the PC: <store>/<time>[-label]/state.json (+ info.json, phone-copies/).
 """
 from __future__ import annotations
-import argparse, hashlib, json, os, re, subprocess, sys, time
+import argparse, hashlib, json, os, re, shlex, subprocess, sys, time
 from pathlib import Path
 
 PACKAGE = 'app.twinhorizons.game'
@@ -48,7 +48,7 @@ class Phone:
 
     def app(self, command):
         """Run a shell command as the game, inside its private folder."""
-        code, out, err = self.run('shell', 'run-as %s sh -c "%s"; echo __rc=$?' % (self.package, command))
+        code, out, err = self.run('shell', 'run-as %s sh -c %s; echo __rc=$?' % (self.package, shlex.quote(command)))
         m = re.search(r'__rc=(\d+)\s*$', out)
         return (int(m.group(1)) if m else 1), (out[:m.start()] if m else out + err)
 
@@ -252,12 +252,14 @@ def cmd_push(a, phone):
     phone.check()
     phone.stop()
     previous = backup(phone, a.store, 'before-push', why='before push of ' + source.parent.name)
-    code, out, err = phone.run('push', str(source), TEMP)
-    if code:
-        sys.exit('adb push failed: ' + out + err)
-    # Copy as the game, then rename: the game never sees a half-written file.
-    code, out = phone.app('mkdir -p %s && cp %s %s.pc && mv %s.pc %s' % (phone.data, TEMP, phone.save, phone.save, phone.save))
-    phone.run('shell', 'rm', '-f', TEMP)
+    try:
+        code, out, err = phone.run('push', str(source), TEMP)
+        if code:
+            sys.exit('adb push failed: ' + out + err)
+        # Copy as the game, then rename: the game never sees a half-written file.
+        code, out = phone.app('mkdir -p %s && cp %s %s.pc && mv %s.pc %s' % (phone.data, TEMP, phone.save, phone.save, phone.save))
+    finally:
+        phone.run('shell', 'rm', '-f', TEMP)   # the plaintext save must not stay in the shared temp folder
     if code:
         sys.exit('could not write the save on the phone: ' + out)
     kept = 'the earlier save is in %s' % previous if previous else 'there was no earlier save on the phone'

@@ -20,7 +20,7 @@ import re
 
 # girlNN/l2dXX: a Live2D bundle (l2d/girlNN/); girlNN/2daXX: a Spine bundle (2danimation/girlNN_2daXX.u);
 # title/<name>: a title screen (spine_catalog.TITLES)
-KEY_RE = re.compile(r"^(girl\d{2,4}/(l2d|2da)[0-9a-z_]+|title/[a-z]+)$")
+KEY_RE = re.compile(r"^(girl\d{2,4}/(l2d|2da)[0-9a-z_]+|girl\d{2}/stars|title/[a-z]+)$")
 
 
 def valid_key(key):
@@ -258,12 +258,17 @@ def build(bundles, cache, tables):
         })
     import spine_catalog                       # imports this module: import it here, not at the top
     models += spine_catalog.models(bundles, cache, tables, nm)
+    import oath_stars                          # the girls whose star is a still picture (the others have Spine)
+    spine_stars = {"girl" + m["suit"][3:] for m in models
+                   if m["girl"] == "girl304" and re.match(r"2da\d\d$", m["suit"])}
+    models += oath_stars.rows(bundles, cache, tables, nm, skip=spine_stars)
     models = merge_same_models(models, cache)
+    stars_label = oath_stars.label(tables)
     usage = load_usage(cache)
     girls = {}
     listed = []
     for m in models:
-        group = arrange(m, nm)
+        group = arrange(m, nm, stars_label)
         if group is None:
             continue
         listed.append(m)
@@ -281,15 +286,16 @@ def build(bundles, cache, tables):
 # kept as keys; a model may be shown under another group (m["group"]).
 # One character with two ids in the game data: shown as one.
 MERGE = {"girl117": "girl113",      # Cecilia is Allocer
-         "girl116": "girl106"}      # Nidhogg: the boy (106) and the dragon (116), same name in the English text
+         "girl116": "girl106",      # Nidhogg: the boy (106) and the dragon (116), same name in the English text
+         "girl118": "girl16"}       # the story's Final Backup is Yui (main2.nstory1107126)
 GROUP_NAMES = {"girl113": "Allocer (Cecilia)",
-               "girl118": "Yui (Final Backup)",      # the story's Final Backup is Yui (main2.nstory1107126)
                "girl120": "Asuka (Joker)",           # Asuka, in Joker's body (the stitched patch and crown)
                "girl125": "Unnamed enemy (mon_249)", # no name in the English text; its atlas parts are mon_249_*
                "props": "Props and UI animations", "title": "Title screens"}
 # the models of a merged character: which one each is (the English text names them)
 MERGED_NAMES = {"girl113/l2d01": "Allocer", "girl117/l2d01": "Cecilia",
-                "girl106/l2d01": "Nidhogg (boy)", "girl116/l2d01": "Nidhogg (dragon)"}
+                "girl106/l2d01": "Nidhogg (boy)", "girl116/l2d01": "Nidhogg (dragon)",
+                "girl118/l2d01": "Final Backup"}
 CUSTOM = {"girl27", "girl201", "girl202", "girl203", "girl204"}    # not in the original game: Neptune, Railgun
 # Spine bundles that are props of event screens, not characters (atlas part names in brackets)
 PROPS = {"girl301/2da01": "Envelope (thank-you letter)", "girl302/2da01": "Amusement park",
@@ -298,8 +304,8 @@ PROPS = {"girl301/2da01": "Envelope (thank-you letter)", "girl302/2da01": "Amuse
          "girl304/2da3001": "Lottery wheel", "girl1001/2daqiqiu": "Balloon"}
 
 
-def arrange(m, nm):
-    """Set m["group"] (the list group) and, for props and sketches, its name; returns the group."""
+def arrange(m, nm, stars_label="Oath stars"):
+    """Set m["group"] (the list group) and, for props and oath stars, its name; returns the group."""
     girl, suit = m["key"].split("/")
     group = MERGE.get(girl, girl)
     if m["key"] in MERGED_NAMES:
@@ -309,8 +315,8 @@ def arrange(m, nm):
     elif girl == "girl1002":
         return None     # the girls of the Snow, Sky and Shards titles: each title screen shows them (not listed twice)
     elif girl == "girl304" and re.match(r"2da\d\d$", suit):
-        # girl304/2daNN: a white sketch of girl NN (the Railgun gacha screen shows girl304_2da01)
-        group, m["name"], m["kind"] = "girl%s" % suit[3:], "Sketch", "Sketch"
+        # girl304/2daNN: girl NN's portrait in her star of the oath screen (oath_stars.py; the others are stills)
+        group, m["name"], m["kind"] = "girl%s" % suit[3:], stars_label, stars_label
     m["group"] = group
     return group
 

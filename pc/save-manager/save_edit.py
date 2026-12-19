@@ -208,6 +208,8 @@ def model(state, names):
 
 # ---------------------------------------------------------------- write
 def as_int(v, lo, hi, what):
+    if isinstance(v, bool):
+        raise EditError('%s: %r is not a whole number' % (what, v))
     try:
         n = int(v)
     except (TypeError, ValueError):
@@ -314,18 +316,25 @@ def apply(state, changes, names):
             i['enhanceLevel'], i['enhanceExp'] = lvl, 0
         if 'skills' in v:
             old = list(i.get('cardSkillLevels') or [1, 1, 1, 1])
-            new = [as_int(s, 1, top_skill, label + ' skill Lv.') for s in v['skills']][:len(SKILL_SLOTS)]
+            if not isinstance(v['skills'], list) or len(v['skills']) != len(SKILL_SLOTS):
+                raise EditError('%s: skills need exactly %d values' % (label, len(SKILL_SLOTS)))
+            new = [as_int(s, 1, top_skill, label + ' skill Lv.') for s in v['skills']]
             if new != old:
                 log.append('%s: skills %s -> %s' % (label, '/'.join(map(str, old)), '/'.join(map(str, new))))
                 i['cardSkillLevels'] = new
 
+    used = [i.get('guid') for i in inv if isinstance(i, dict) and isinstance(i.get('guid'), int)]
+    next_guid = max(int(p.get('nextItemGuid') or 1), max(used, default=0) + 1)
+    owned = {card_key(i) for i in inv if isinstance(i, dict) and i.get('genre') == 1}
+
     def new_row(key, **extra):
+        nonlocal next_guid
         g, d, pa, tl = (int(x) for x in key.split('-'))
-        used = [i.get('guid') for i in inv if isinstance(i, dict) and isinstance(i.get('guid'), int)]
-        row = {'guid': max(int(p.get('nextItemGuid') or 1), max(used, default=0) + 1), 'genre': g, 'detail': d, 'particular': pa, 'templateLevel': tl,
+        row = {'guid': next_guid, 'genre': g, 'detail': d, 'particular': pa, 'templateLevel': tl,
                'count': 1, 'createTime': now, 'enhanceLevel': 0, 'enhanceExp': 0, 'breakLevel': 0, 'lockOn': 0}
         row.update(extra)
-        p['nextItemGuid'] = row['guid'] + 1
+        next_guid = row['guid'] + 1
+        p['nextItemGuid'] = next_guid
         inv.append(row)
         return row
 
@@ -333,6 +342,9 @@ def apply(state, changes, names):
         t = templates.get(key)
         if not t:
             raise EditError('unknown card %s' % key)
+        if key in owned:
+            raise EditError('card %s is already in the save or listed twice' % key)
+        owned.add(key)
         new_row(key, enhanceLevel=1, cardSkillLevels=[1, 1, 1, 1])
         log.append('New card: %s (%s)' % (t['name'], t['girl']))
         if t['girlId'] not in girls:

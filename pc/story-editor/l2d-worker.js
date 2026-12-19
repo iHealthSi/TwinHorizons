@@ -13,11 +13,11 @@ function evalSegments(s, t) {
     const typ = s[i];
     if (typ === 1) {
       const c1y = s[i + 2], c2y = s[i + 4], x = s[i + 5], y = s[i + 6];
-      if (t <= x) { const k = (t - px) / (x - px), u = 1 - k; return u * u * u * py + 3 * u * u * k * c1y + 3 * u * k * k * c2y + k * k * k * y; }
+      if (t <= x) { const k = x > px ? (t - px) / (x - px) : 1, u = 1 - k; return u * u * u * py + 3 * u * u * k * c1y + 3 * u * k * k * c2y + k * k * k * y; }
       px = x; py = y; i += 7;
     } else {
       const x = s[i + 1], y = s[i + 2];
-      if (t < x || (typ === 3 && t <= x)) return typ === 0 ? py + ((t - px) / (x - px)) * (y - py) : typ === 2 ? py : y;
+      if (t < x || (typ === 3 && t <= x)) return typ === 0 ? (x > px ? py + ((t - px) / (x - px)) * (y - py) : y) : typ === 2 ? py : y;
       px = x; py = y; i += 3;
     }
   }
@@ -59,7 +59,7 @@ onmessage = e => {
       uvs: dr.vertexUvs.map(a => new Float32Array(a)),
       indices: dr.indices.map(a => new Uint16Array(a)),
     };
-    postMessage(out);
+    postMessage(out, [...out.positions, ...out.uvs, ...out.indices].map(a => a.buffer));
   } catch (err) {
     postMessage({ok: false, error: String(err && err.message || err)});
   }

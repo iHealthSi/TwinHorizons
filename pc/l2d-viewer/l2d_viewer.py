@@ -173,8 +173,11 @@ def model_keys(args):
 
 
 def key_format(key):
-    """live2d, spine, title or rig (a Unity sprite rig, unity_rig.py)."""
+    """live2d, spine, title, rig (a Unity sprite rig, unity_rig.py) or image (a still picture, oath_stars.py)."""
+    import oath_stars
     import spine_catalog
+    if oath_stars.is_key(key):
+        return "image"
     if spine_catalog.is_rig_key(key):
         return "rig"
     return "title" if spine_catalog.is_title_key(key) else "spine" if spine_catalog.is_spine_key(key) else "live2d"
@@ -243,6 +246,9 @@ def is_current(args, key, choices=None):
     patches applied (patching.in_sync)."""
     out = model_dir(args, key)
     fmt = key_format(key)
+    if fmt == "image":
+        import oath_stars
+        return oath_stars.current(out)
     if fmt == "rig":
         import spine_catalog
         bundle = spine_catalog.picture_bundle(bundle_roots(args), spine_catalog.RIGS[key])
@@ -355,7 +361,39 @@ def ensure_extracted(args, key, force=False):
             os.makedirs(os.path.dirname(out), exist_ok=True)
             os.replace(tmp, out)
         patching.sync(out, key, bundle, patching.load_choices(args.cache))
+        ensure_backdrop(args, key, out)
     return out
+
+
+def ensure_backdrop(args, key, out):
+    """A Live2D skin with a background prefab in the suit table (Eksistere's EX City, the vow skins): backdrop.json
+    and its pictures (spine_catalog.extract_live2d_backdrop); "backdrop.none" (holding CARD_VERSION) = none."""
+    import spine_catalog
+    js, none = os.path.join(out, "backdrop.json"), os.path.join(out, "backdrop.none")
+    for p in (js, none):
+        try:
+            with open(p, encoding="utf-8") as f:
+                body = f.read()
+            if (json.loads(body).get("version") if p == js else int(body.strip())) == spine_catalog.CARD_VERSION:
+                return
+        except (OSError, ValueError, AttributeError):
+            pass
+    tables = getattr(args, "tables", None)
+    prefab = spine_catalog.suit_bg_prefab(tables, key)
+    try:
+        scene = prefab and spine_catalog.extract_live2d_backdrop(bundle_roots(args), key, out, prefab,
+                                                                 spine_catalog.suit_screen_scale(tables, key))
+    except Exception as e:          # a broken prefab must not stop the model from opening
+        print("backdrop of %s not read: %s: %s" % (key, type(e).__name__, e))
+        scene = None
+    if scene:
+        if os.path.isfile(none):
+            os.remove(none)
+    else:
+        if os.path.isfile(js):
+            os.remove(js)
+        with open(none, "w", encoding="utf-8") as f:
+            f.write(str(spine_catalog.CARD_VERSION))
 
 
 def ensure_spine(args, key, fmt, force=False):
@@ -364,6 +402,21 @@ def ensure_spine(args, key, fmt, force=False):
     import spine_catalog
     import unity_spine
     out = model_dir(args, key)
+    if fmt == "image":
+        import oath_stars
+        with _extract_lock, _cache_lock(out):
+            if force or not oath_stars.current(out):
+                tmp = out + ".tmp"
+                shutil.rmtree(tmp, ignore_errors=True)
+                try:
+                    oath_stars.extract(bundle_roots(args), key, tmp)
+                except BaseException:
+                    shutil.rmtree(tmp, ignore_errors=True)
+                    raise
+                shutil.rmtree(out, ignore_errors=True)
+                os.makedirs(os.path.dirname(out), exist_ok=True)
+                os.replace(tmp, out)
+        return out
     if fmt == "rig":
         import unity_rig
         bundle = spine_catalog.picture_bundle(bundle_roots(args), spine_catalog.RIGS[key])
@@ -421,9 +474,11 @@ def ensure_spine(args, key, fmt, force=False):
         except OSError:
             pass
         if not current:
-            roots = bundle_roots(args)
+            roots, tables = bundle_roots(args), getattr(args, "tables", None)
             if (spine_catalog.extract_card_scene(roots, key, out) is None
-                    and spine_catalog.extract_skin_scene(roots, key, out) is None):
+                    and spine_catalog.extract_skin_scene(
+                        roots, key, out, spine_catalog.suit_bg_prefab(tables, key),
+                        spine_catalog.suit_screen_scale(tables, key)) is None):
                 with open(none, "w", encoding="utf-8") as f:
                     f.write(str(spine_catalog.CARD_VERSION))
                 if os.path.isfile(card):        # an older scene that no longer resolves: not shown any more
@@ -443,7 +498,8 @@ def spine_payload(args, key, d):
     the Spine model of its girls (base, skeleton, atlas) and its pictures."""
     rep = load_json(os.path.join(d, "extract.json"))
     if rep.get("type") == "rig":              # a Unity sprite rig: web/rig-model.js loads rig.json
-        out = {"key": key, "format": "rig", "base": "/models/" + key + "/", "extract": rep,
+        out = {"key": key, "format": "rig", "still": bool(rep.get("still")), "base": "/models/" + key + "/",
+               "extract": rep,
                "spine": {"animations": rep["animations"]}, "behaviour": spine_behaviour(sorted(rep["animations"]))}
         if os.path.isfile(os.path.join(d, "scene.json")):        # a rig shown as a title (spine_catalog.RIG_TITLES)
             scene = load_json(os.path.join(d, "scene.json"))
@@ -500,8 +556,16 @@ def model_payload(args, key, d):
     rep = patching.model_record(d)
     rep.setdefault("patches", [])
     anim = json.load(open(os.path.join(d, "animator.json"), encoding="utf-8"))
-    return {"key": key, "base": "/models/" + key + "/", "model3": rep["model3"], "extract": rep, "animator": anim,
-            "behaviour": catalog.behaviour(key, rep, anim, args.tables)}
+    out = {"key": key, "base": "/models/" + key + "/", "model3": rep["model3"], "extract": rep, "animator": anim,
+           "behaviour": catalog.behaviour(key, rep, anim, args.tables)}
+    if os.path.isfile(os.path.join(d, "backdrop.json")):     # a skin's background (ensure_backdrop), model units
+        scene = load_json(os.path.join(d, "backdrop.json"))
+        for im in scene["back"]:
+            im["url"] = "/models/" + key + "/" + im["file"]
+        if scene.get("particles"):
+            scene["particlesUrl"] = "/models/" + key + "/" + scene["particles"]
+        out["backdrop"] = scene
+    return out
 
 
 def busy_job(handler):
@@ -559,6 +623,67 @@ def export_args(body):
     return out
 
 
+EXPORT_TIMEOUT = 70 * 60   # seconds for one whole export: longer than its stages together (2 x 30 min + gates),
+                           # so export.py's own stage limits fire first and clean up its children
+LOG_KEEP = 64 * 1024
+JOBS_KEEP = 20
+
+
+def add_log(job, text):
+    """Append to a job's log and keep only the last LOG_KEEP characters."""
+    log = job["log"] + text
+    job["log"] = log[-LOG_KEEP:] if len(log) > LOG_KEEP else log
+
+
+def trim_jobs(jobs):
+    """Drop the oldest finished jobs beyond JOBS_KEEP (call with the jobs lock held)."""
+    done = [k for k, j in jobs.items() if j["state"] != "running"]
+    for k in done[:max(0, len(done) - JOBS_KEEP)]:
+        del jobs[k]
+
+
+def run_export_job(job, cmd, out, timeout=None):
+    """Run the export subprocess for a job; kill it on timeout or any error; the job always ends done or failed."""
+    from export import kill_tree
+    timeout = EXPORT_TIMEOUT if timeout is None else timeout
+    state = "failed"
+    p = None
+    timed_out = []
+    timer = None
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                             encoding="utf-8", errors="replace")
+
+        def expire():
+            timed_out.append(True)
+            kill_tree(p)
+        timer = threading.Timer(timeout, expire)
+        timer.daemon = True
+        timer.start()
+        for line in p.stdout:
+            add_log(job, line)
+        p.wait()
+        if timed_out:
+            add_log(job, "\nEXPORT FAIL timed out after %d s\n" % timeout)
+        else:
+            state = "done" if p.returncode == 0 else "failed"
+            rp = os.path.join(out, "report.json")
+            if os.path.isfile(rp):
+                job["report"] = json.load(open(rp, encoding="utf-8"))
+    except Exception as e:
+        add_log(job, "\nEXPORT FAIL %s: %s\n" % (type(e).__name__, e))
+    finally:
+        if timer:
+            timer.cancel()
+        if p is not None and p.poll() is None:
+            try:
+                kill_tree(p)
+                p.wait(timeout=30)
+            except Exception:
+                pass
+        job["state"] = state   # never left "running": that would block every later export
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "th-l2d/1"
     args = None
@@ -573,6 +698,9 @@ class Handler(BaseHTTPRequestHandler):
         if port == 80:   # browsers leave the default port out of Host and Origin
             hosts |= {"127.0.0.1", "localhost"}
         if (self.headers.get("Host") or "") not in hosts:
+            return False
+        site = self.headers.get("Sec-Fetch-Site")   # a cross-site <img> must not reach the GET routes that write the cache
+        if site is not None and site not in ("same-origin", "none"):
             return False
         origin = self.headers.get("Origin")
         return origin is None or origin in {"http://" + h for h in hosts}
@@ -611,8 +739,8 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def inside(root, rel):
-        p = os.path.abspath(os.path.join(root, rel))
-        return p if p.startswith(os.path.abspath(root) + os.sep) else None
+        p = os.path.realpath(os.path.join(root, rel))
+        return p if p.startswith(os.path.realpath(root) + os.sep) else None
 
     def do_GET(self):
         a = self.args
@@ -713,6 +841,8 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(n) or b""
         if not self.local_request():
             return self.send_json(403, {"error": "not a local request"})
+        if self.headers.get("X-TH-GUI") != "1":
+            return self.send_json(403, {"error": "missing X-TH-GUI header"})
         if self.path.startswith("/api/thumb/"):
             key = self.path[len("/api/thumb/"):].strip("/")
             head = b"data:image/png;base64,"
@@ -804,23 +934,10 @@ class Handler(BaseHTTPRequestHandler):
                        + (["--tables", a.tables] if a.tables else []) + flags)
                 job = {"id": jid, "key": key, "state": "running", "log": "", "out": "/exports/" + jid + "/"}
                 self.jobs[jid] = job
+                trim_jobs(self.jobs)
 
             def run():
-                state = "failed"
-                try:
-                    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                         encoding="utf-8", errors="replace")
-                    for line in p.stdout:
-                        job["log"] += line
-                    p.wait()
-                    state = "done" if p.returncode == 0 else "failed"
-                    rp = os.path.join(out, "report.json")
-                    if os.path.isfile(rp):
-                        job["report"] = json.load(open(rp, encoding="utf-8"))
-                except Exception as e:
-                    job["log"] += "\n%s: %s\n" % (type(e).__name__, e)
-                finally:
-                    job["state"] = state   # never left "running": that would block every later export
+                run_export_job(job, cmd, out)
 
             threading.Thread(target=run, daemon=True).start()
             return self.send_json(200, job)

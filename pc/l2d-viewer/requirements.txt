@@ -1,0 +1,4 @@
+# Tested with UnityPy 1.25 and Pillow 12. UnityPy internals are used: stay on 1.x. numpy: base models only.
+UnityPy>=1.20,<2
+Pillow>=10
+numpy>=1.24

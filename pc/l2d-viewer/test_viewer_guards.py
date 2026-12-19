@@ -149,11 +149,13 @@ class LocalRequests(unittest.TestCase):
         cls.srv.server_close()
         shutil.rmtree(cls.H.args.cache, ignore_errors=True)
 
-    def req(self, method, path, headers=None, body=None):
+    def req(self, method, path, headers=None, body=None, gui=True):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         c.putrequest(method, path, skip_host=True)
         for k, v in (headers if headers is not None else {"Host": "127.0.0.1:%d" % self.port}).items():
             c.putheader(k, v)
+        if method == "POST" and gui:
+            c.putheader("X-TH-GUI", "1")
         data = json.dumps(body).encode() if body is not None else b""
         c.putheader("Content-Length", str(len(data)))
         c.endheaders(data)
@@ -169,6 +171,16 @@ class LocalRequests(unittest.TestCase):
     def test_other_host_refused(self):
         self.assertEqual(self.req("GET", "/api/job/none", {"Host": "evil.example:%d" % self.port})[0], 403)
         self.assertEqual(self.req("GET", "/api/job/none", {})[0], 403)
+
+    def test_sec_fetch_site(self):
+        for site, code in (("cross-site", 403), ("same-site", 403), ("same-origin", 404), ("none", 404)):
+            h = {"Host": "127.0.0.1:%d" % self.port, "Sec-Fetch-Site": site}
+            self.assertEqual(self.req("GET", "/api/job/none", h)[0], code, site)
+
+    def test_post_needs_gui_header(self):
+        h = {"Host": "127.0.0.1:%d" % self.port}
+        self.assertEqual(self.req("POST", "/api/export", h, {"key": "girl04/l2d8001", "seconds": 3600}, gui=False)[0], 403)
+        self.assertEqual(self.req("POST", "/api/export", h, {"key": "girl04/l2d8001", "seconds": 3600})[0], 400)
 
     def test_cross_site_post_refused(self):
         h = {"Host": "127.0.0.1:%d" % self.port, "Origin": "https://evil.example"}
@@ -207,6 +219,7 @@ class LocalRequests(unittest.TestCase):
             c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
             c.putrequest("POST", "/api/export", skip_host=True)
             c.putheader("Host", "127.0.0.1:%d" % self.port)
+            c.putheader("X-TH-GUI", "1")
             c.putheader("Content-Length", value)
             c.endheaders()
             r = c.getresponse()
@@ -240,6 +253,76 @@ class LocalRequests(unittest.TestCase):
         finally:
             del self.H.jobs["x"]
         self.assertEqual(code, 409)
+
+
+class Inside(unittest.TestCase):
+    def test_path_resolving_outside_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "root")
+            os.makedirs(root)
+            open(os.path.join(root, "a.txt"), "w").close()
+            self.assertEqual(l2d_viewer.Handler.inside(root, "a.txt"), os.path.realpath(os.path.join(root, "a.txt")))
+            self.assertIsNone(l2d_viewer.Handler.inside(root, "../x"))
+            real = os.path.realpath
+            outside = os.path.realpath(tmp)
+            with unittest.mock.patch("os.path.realpath", lambda p: outside if p.endswith("link") else real(p)):
+                self.assertIsNone(l2d_viewer.Handler.inside(root, "link"))
+
+
+class ExportJobs(unittest.TestCase):
+    def test_log_keeps_the_last_64k(self):
+        job = {"log": ""}
+        for i in range(200):
+            l2d_viewer.add_log(job, "%04d " % i + "x" * 1019 + "\n")
+        self.assertEqual(len(job["log"]), l2d_viewer.LOG_KEEP)
+        self.assertTrue(job["log"].endswith("x" * 1019 + "\n"))
+        self.assertIn("0199", job["log"])
+        self.assertNotIn("0000", job["log"])
+
+    def test_only_20_finished_jobs_kept(self):
+        jobs = {"j%d" % i: {"state": "done"} for i in range(30)}
+        jobs["run"] = {"state": "running"}
+        l2d_viewer.trim_jobs(jobs)
+        self.assertEqual(len(jobs), 21)
+        self.assertIn("run", jobs)
+        self.assertNotIn("j0", jobs)
+        self.assertIn("j29", jobs)
+
+    def test_timeout_kills_the_child_and_fails_the_job(self):
+        class Child:
+            returncode = None
+
+            def __init__(self, *a, **k):
+                self.killed = threading.Event()
+                self.stdout = self
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                self.killed.wait(10)
+                raise StopIteration
+
+            def kill(self):
+                self.returncode = -9
+                self.killed.set()
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def poll(self):
+                return self.returncode
+        made = []
+
+        def popen(*a, **k):
+            made.append(Child())
+            return made[0]
+        job = {"id": "x", "state": "running", "log": ""}
+        with unittest.mock.patch("subprocess.Popen", popen):
+            l2d_viewer.run_export_job(job, ["x"], tempfile.gettempdir(), timeout=0.2)
+        self.assertEqual(job["state"], "failed")
+        self.assertIn("timed out", job["log"])
+        self.assertTrue(made[0].killed.is_set())
 
 
 class CacheLock(unittest.TestCase):

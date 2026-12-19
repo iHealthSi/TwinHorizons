@@ -75,17 +75,10 @@ export class SpineModel {
     return m;
   }
 
-  // screen width / height of a title (screen.js): the frame and its pictures refit; the girls stay centred
-  // The girls are pinned to the background picture: on another screen shape the picture is refitted (scaled about
-  // the frame centre), so the skeleton's place and scale follow the picture's scale and every girl keeps her spot.
+  // screen width / height of a title (screen.js): the frame and its pictures refit; the girls keep their size and their
+  // offset from the centre, as in the game
   setAspect(a) {
-    if (!this.isTitle || !this.scene) return;
-    fitScene(this.scene, a, this.images);
-    const sp = this.scene.spine, bg = this.images.find((im) => im.fit === "cover" && im.base);
-    if (!sp || !this.skel || !bg) return;
-    const f = bg.w / bg.base.w;
-    this.skel.x = sp.x * f; this.skel.y = sp.y * f;
-    this.skel.scaleX = this.skel.scaleY = sp.scale * f;
+    if (this.isTitle && this.scene) fitScene(this.scene, a, this.images);
   }
 
   play(name, opt = {}) {

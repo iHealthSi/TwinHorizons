@@ -409,7 +409,7 @@ function rich(s) {
 }
 function plain(s) { return (s || "").replace(/<\/?(color|size|b|i)[^>]*>/g, "").replace(/\\n/g, "\n"); }
 async function api(path, body) {
-  const r = await fetch(path, body ? {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)} : {});
+  const r = await fetch(path, body ? {method: "POST", headers: {"Content-Type": "application/json", "X-TH-Story": "1"}, body: JSON.stringify(body)} : {});
   const j = await r.json();
   if (!r.ok) throw new Error(j.error || r.statusText);
   return j;
@@ -793,7 +793,7 @@ async function buildL2d(girl, clothes) {
     const first = info.idle && info.idle[0] && info.idle[0][0] && info.clips[info.idle[0][0].clip];
     const clip = first ? await (await fetch(file(first))).json() : null;
     const data = await l2dMeshes(moc, start, clip);
-    if (!data.ok) { console.warn("Live2D model " + info.key + ": " + data.error); avoid.push(info.outfit); continue; }
+    if (!data.ok) { console.warn("Live2D model " + info.key + ": " + data.error); avoid.push(info.outfit); api("/api/l2d/bad", {girl: Number(info.girl), outfit: Number(info.outfit)}).catch(() => {}); continue; }
     const imgs = [];
     for (let i = 0; i < info.textures; i++) imgs.push(await new Promise((ok, no) => { const im = new Image(); im.onload = () => ok(im); im.onerror = () => no(new Error("texture")); im.src = file("tex" + i + ".png"); }));
     const out = await drawL2d(data, imgs);

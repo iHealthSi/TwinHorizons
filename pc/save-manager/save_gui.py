@@ -128,6 +128,7 @@ class App:
         self.store = store
         self.names_path = names_path      # Path or None
         self._names = None
+        self._meta = {}                   # folder name -> (stat key, row or None); see backups()
         self.phone = st.Phone(adb, PACKAGE, serial)
 
     def phone_save(self):
@@ -174,30 +175,62 @@ class App:
             s['bytes'] = len(body)
             return s
 
-    def backups(self):
-        rows = []
-        for r in reversed(st.saves(self.store)):
-            folder = r['path'].parent
-            try:
-                info = json.loads((folder / 'info.json').read_text(encoding='utf8'))
-            except (OSError, ValueError):
-                info = {}           # no or unreadable info.json: the save is still listed
+    @staticmethod
+    def read_row(folder):
+        """(row, info, body) of one backup folder as st.saves() builds the row, or None when info.json is not valid."""
+        body = (folder / 'state.json').read_bytes()
+        try:
+            info = json.loads((folder / 'info.json').read_text(encoding='utf8')) if (folder / 'info.json').is_file() else {}
             if not isinstance(info, dict):
-                info = {}
+                raise ValueError('not an object')
+        except (ValueError, OSError):
+            print('warning: skipping %s: info.json is not valid JSON' % folder.name, file=sys.stderr)
+            return None
+        return {'name': folder.name, 'bytes': len(body), 'sha256': st.sha(body), 'label': info.get('label', ''),
+                'path': folder / 'state.json'}, info, body
+
+    def backups(self):
+        # A click must not read and hash every backup again: rows are cached by the stat of the two files.
+        store = self.store
+        folders = sorted(p for p in store.iterdir() if (p / 'state.json').is_file()) if store.is_dir() else []
+        rows, seen = [], {}
+        for folder in folders:
             try:
-                head = headline(json.loads(r['path'].read_bytes().decode('utf8')))
-            except Exception:
-                head = 'unreadable'
-            rows.append({'name': r['name'], 'bytes': r['bytes'], 'sha256': r['sha256'][:12], 'label': r['label'],
-                         'when': info.get('when', ''), 'reason': info.get('reason', ''), 'headline': head,
-                         'copies': len(info.get('phoneCopies') or {})})
-        return rows
+                s = (folder / 'state.json').stat()
+                i = folder / 'info.json'
+                key = (s.st_mtime_ns, s.st_size, i.stat().st_mtime_ns if i.is_file() else None)
+                hit = self._meta.get(folder.name)
+                if hit and hit[0] == key:
+                    row = hit[1]
+                else:
+                    got = self.read_row(folder)
+                    row = None
+                    if got:
+                        r, info, body = got
+                        try:
+                            head = headline(json.loads(body.decode('utf8')))
+                        except Exception:
+                            head = 'unreadable'
+                        row = {'name': r['name'], 'bytes': r['bytes'], 'sha256': r['sha256'][:12], 'label': r['label'],
+                               'when': info.get('when', ''), 'reason': info.get('reason', ''), 'headline': head,
+                               'copies': len(info.get('phoneCopies') or {})}
+            except OSError:
+                continue                # the folder went away while we looked
+            seen[folder.name] = (key, row)
+            if row:
+                rows.append(row)
+        self._meta = seen               # folders that no longer exist drop out
+        return rows[::-1]
 
     def find(self, name):
-        for r in st.saves(self.store):
-            if r['name'] == name:
-                return r
-        raise Failure('no such backup: %r' % name)
+        # Any folder the list shows (a hand-made copy too), but only a direct child of the store, by its exact name.
+        if not isinstance(name, str) or name in ('', '.', '..') or name not in {p.name for p in self.store.iterdir()}:
+            raise Failure('no such backup: %r' % name)
+        folder = self.store / name
+        got = self.read_row(folder) if (folder / 'state.json').is_file() else None
+        if not got:
+            raise Failure('no such backup: %r' % name)
+        return got[0]
 
     def backup_summary(self, name):
         r = self.find(name)
@@ -313,6 +346,9 @@ def make_handler(app, port):
             # DNS-rebinding and cross-site protection: this server can wipe a save.
             if self.headers.get('Host') not in allowed_hosts:
                 self.send(403, {'error': 'bad Host header'})
+                return False
+            if self.headers.get('Sec-Fetch-Site') not in (None, 'same-origin', 'none'):
+                self.send(403, {'error': 'cross-site request'})
                 return False
             origin = self.headers.get('Origin')
             if origin and origin.split('://', 1)[-1] not in allowed_hosts:
@@ -549,10 +585,11 @@ function render(s,title){
   <h2 style="margin-top:14px">Other</h2>${kv(s.other)}
   <details><summary>All top-level save fields</summary><pre>${esc(JSON.stringify(s.keys,null,1))}</pre></details>
   <div class="mute mono" style="margin-top:8px">sha ${esc(s.sha256)} &middot; ${s.bytes.toLocaleString()} bytes</div>`}
+function markSel(){document.querySelectorAll('tr.pick').forEach(tr=>tr.classList.toggle('sel',!!selected&&selected.name===tr.dataset.n))}
 async function showPhone(){const s=await api('/api/phone/summary');phoneSummary=s;
-  selected={kind:'phone'};$('detail').innerHTML=render(s,'Current phone save');updatePush();await loadBackups()}
+  selected={kind:'phone'};$('detail').innerHTML=render(s,'Current phone save');updatePush();markSel()}
 async function showBackup(name){const s=await api('/api/backup/summary?name='+encodeURIComponent(name));
-  selected={kind:'backup',name,summary:s};$('detail').innerHTML=render(s,'Backup '+name);updatePush();await loadBackups()}
+  selected={kind:'backup',name,summary:s};$('detail').innerHTML=render(s,'Backup '+name);updatePush();markSel()}
 
 function confirmDialog({title,body,word,go}){return new Promise(res=>{
   const d=$('dlg');$('dTitle').textContent=title;$('dBody').innerHTML=body;$('dWord').textContent=word;
@@ -713,7 +750,7 @@ function secGirls(){const m=E.m,d=E.d;
 function secCards(){const m=E.m,d=E.d,f=E.cardGirl;
   const shown=m.cards.filter(c=>f==='all'||c.girlId==f);
   const girlsWithCards=[...new Map(m.cards.map(c=>[c.girlId,c.girl])).entries()];
-  const addGirl=E.addGirl||String(m.allGirls[0].id),cat=(m.cardCatalog[addGirl]||[]).filter(c=>!d.addCards.some(a=>a.key===c.key));
+  const addGirl=E.addGirl||String((m.allGirls[0]||{}).id),cat=(m.cardCatalog[addGirl]||[]).filter(c=>!d.addCards.some(a=>a.key===c.key));
   const sk=(c,i)=>{const v=d.cards[c.guid].skills[i];return `<select data-f="cs:${c.guid}:${i}" aria-label="${m.skillSlots[i]} skill" class="${v!==c.skills[i]?'chg':''}">${opts(1,m.cardMaxSkill,v)}</select>`};
   return `<section class="card" id="e-cards"><h2>Cards${hint('cards')}</h2><p class="lead">${m.cards.length} cards. Lv. and Limit Break as on the card screen.</p>
   <div class="tools"><select data-f="cardgirl" aria-label="Show cards of"><option value="all">All girls</option>${girlsWithCards.map(([id,n])=>`<option value="${id}"${f==id?' selected':''}>${esc(n)}</option>`).join('')}</select>
@@ -786,11 +823,11 @@ $('eBody').addEventListener('click',ev=>{const b=ev.target.closest('[data-act]')
   if(a==='maxaff'){for(const g of m.girls)d.girls[g.id].level=g.max;return redraw('e-girls',secGirls())}
   if(a==='fullmood'){for(const g of m.girls)d.girls[g.id].mood=100;return redraw('e-girls',secGirls())}
   if(a==='maxcards'){for(const c of m.cards)if(E.cardGirl==='all'||c.girlId==E.cardGirl){const v=d.cards[c.guid];v.brk=3;v.level=c.caps[3]||70;v.skills=v.skills.map(()=>m.cardMaxSkill)}return redraw('e-cards',secCards())}
-  if(a==='addcard'){const k=$('eAddCard').value,g=E.addGirl||String(m.allGirls[0].id),c=(m.cardCatalog[g]||[]).find(x=>x.key===k);if(c)d.addCards.push(c);return redraw('e-cards',secCards())}
+  if(a==='addcard'){const k=$('eAddCard').value,g=E.addGirl||String((m.allGirls[0]||{}).id),c=(m.cardCatalog[g]||[]).find(x=>x.key===k);if(c)d.addCards.push(c);return redraw('e-cards',secCards())}
   if(a==='uncard'){d.addCards.splice(Number(b.dataset.i),1);return redraw('e-cards',secCards())}
   if(a==='diff'){E.diff=Number(b.dataset.d);return redraw('e-story',secStory())}
   if(a==='chall'||a==='chnone'){for(const s of chapter(b.dataset.ch).stages)setClear(s.id,a==='chall')}
-  if(a==='upto'){const last=chapter($('eUpTo').value),end=Math.max(...last.stages.map(s=>s.id));for(const id of m.story.order)if((id>>16)<(last.stages[0].id>>16)||((id>>16)===(last.stages[0].id>>16)&&id<=end))setClear(id,true)}
+  if(a==='upto'){const last=chapter($('eUpTo').value);if(!last||!last.stages.length)return;const end=Math.max(...last.stages.map(s=>s.id));for(const id of m.story.order)if((id>>16)<(last.stages[0].id>>16)||((id>>16)===(last.stages[0].id>>16)&&id<=end))setClear(id,true)}
   if(a==='unlock'){const s=Number(b.dataset.s);if((s&255)===1){for(const id of m.story.order){setClear(id,true);if(id===s)break}}else{for(const id of m.story.order)if((id>>16)<=(s>>16))setClear(id,true);setClear(s,true)}}
   if(['chall','chnone','upto','unlock'].includes(a)){redraw('e-story',secStory());return redraw('e-unlocks',secUnlocks())}
   if(a==='outfit'){const k=b.dataset.k,i=d.addCostumes.findIndex(x=>x.key===k);if(i>=0)d.addCostumes.splice(i,1);else d.addCostumes.push(m.costumes.find(c=>c.key===k));return redraw('e-outfits',secOutfits())}

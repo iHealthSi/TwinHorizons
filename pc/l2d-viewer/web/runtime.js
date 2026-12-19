@@ -5,6 +5,10 @@ import { CubismFramework, Option, LogLevel } from "/fw/live2dcubismframework.js"
 import { CubismUserModel } from "/fw/model/cubismusermodel.js";
 import { CubismMatrix44 } from "/fw/math/cubismmatrix44.js";
 import { CubismMotion } from "/fw/motion/cubismmotion.js";
+import { Renderer as ImageRenderer, loadTexture as loadImage } from "/web/spine.js";
+import { ParticleScene } from "/web/particles.js";
+
+const QUAD_UV = new Float32Array([0, 1, 0, 0, 1, 0, 1, 1]), QUAD_IDX = new Uint16Array([0, 1, 2, 2, 3, 0]);
 
 let started = false;
 export function startFramework() {
@@ -222,6 +226,7 @@ export class L2DModel extends CubismUserModel {
   update(dt) {
     const model = this.getModel();
     this.time += dt;
+    if (this.backdrop && this.backdrop.particles && this.showEffects !== false) this.backdrop.particles.update(dt);
     // the cross-fade is over: the baseline goes back to the start pose. Over EASE seconds, not at once: a parameter
     // that the new clip does not drive (a reaction cut short by the idle clip) would jump otherwise.
     if (this.fadeEnd !== null && this.fadeEnd !== undefined && this.time >= this.fadeEnd && this.baseline) {
@@ -339,8 +344,53 @@ export class L2DModel extends CubismUserModel {
     }
   }
 
+  // A skin's background prefab (l2d_viewer.ensure_backdrop): pictures behind the model and its particles, in model
+  // units. Drawn with the Spine player's image renderer; showBackground / showEffects switch the two parts.
+  async loadBackdrop(gl, sc) {
+    const bd = { r: new ImageRenderer(gl), images: [], particles: null };
+    for (const im of sc.back || []) bd.images.push({ ...im, tex: (await loadImage(gl, im.url)).tex });
+    if (sc.particlesUrl) {
+      const u = sc.particlesUrl;
+      try { bd.particles = await ParticleScene.load(gl, u, u.slice(0, u.lastIndexOf("/") + 1)); } catch (e) { bd.particles = null; }
+    }
+    this.backdrop = bd;
+    this.particles = bd.particles;
+  }
+
+  drawBackdrop(view, width, height, fbo, layer) {
+    const bd = this.backdrop, gl = this.gl;
+    if (!bd || !gl) return;
+    const back = layer === "back" && this.showBackground !== false && bd.images.length;
+    const fx = bd.particles && this.showEffects !== false;
+    if (!back && !fx) return;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.viewport(0, 0, width, height);
+    bd.r.begin(view, width, height);
+    if (back) {
+      for (const im of bd.images) {
+        const v = new Float32Array([im.x - im.w / 2, im.y - im.h / 2, im.x - im.w / 2, im.y + im.h / 2,
+          im.x + im.w / 2, im.y + im.h / 2, im.x + im.w / 2, im.y - im.h / 2]);
+        bd.r.draw(im.tex, v, QUAD_UV, QUAD_IDX, [1, 1, 1, 1], null, 0);
+      }
+    }
+    if (fx) bd.particles.draw(bd.r, layer);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.bindVertexArray(null);          // the Live2D renderer sets attributes without a vertex array of its own
+  }
+
+  release() {
+    const bd = this.backdrop, gl = this.gl;
+    if (bd && gl) {
+      for (const im of bd.images) gl.deleteTexture(im.tex);
+      if (bd.particles) bd.particles.release(gl);
+      this.backdrop = null;
+    }
+    super.release();
+  }
+
   // view = {x0, x1, y0, y1} in model units (y up)
   draw(view, width, height, fbo = null) {
+    this.drawBackdrop(view, width, height, fbo, "back");
     const sx = 2 / (view.x1 - view.x0), sy = 2 / (view.y1 - view.y0);
     const tx = -(view.x1 + view.x0) / (view.x1 - view.x0), ty = -(view.y1 + view.y0) / (view.y1 - view.y0);
     const m = new CubismMatrix44();
@@ -349,6 +399,7 @@ export class L2DModel extends CubismUserModel {
     r.setMvpMatrix(m);
     r.setRenderState(fbo, [0, 0, width, height]);
     r.drawModel(this.shaderPath);
+    this.drawBackdrop(view, width, height, fbo, "front");
   }
 
   // ---------------------------------------------------------------- geometry

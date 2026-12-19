@@ -1088,11 +1088,14 @@ export class Animation {
 const VERT = `#version 300 es
 in vec2 aPos;
 in vec2 aUv;
+in vec4 aLight;
 uniform vec2 uScale;
 uniform vec2 uOff;
 out vec2 vUv;
+out vec4 vLight;
 void main() {
   vUv = aUv;
+  vLight = aLight;
   gl_Position = vec4(aPos * uScale + uOff, 0.0, 1.0);
 }`;
 
@@ -1103,17 +1106,19 @@ uniform vec4 uLight;
 uniform vec4 uDark;
 uniform int uFlags;
 in vec2 vUv;
+in vec4 vLight;
 out vec4 outColor;
 void main() {
-  vec4 t = texture(uTex, vUv);
+  vec4 t = texture(uTex, vUv), light = uLight * vLight;
   bool pma = (uFlags & 1) != 0;
   if ((uFlags & 2) != 0) {
     vec3 c = pma ? (t.a > 0.0 ? t.rgb / t.a : vec3(0.0)) : t.rgb;
-    vec3 rgb = (c * uLight.rgb + (1.0 - c) * uDark.rgb) * t.a * uLight.a;
-    outColor = vec4(rgb, t.a * uLight.a);
+    vec3 rgb = (c * light.rgb + (1.0 - c) * uDark.rgb) * t.a * light.a;
+    outColor = vec4(rgb, t.a * light.a);
   } else {
-    vec3 pre = pma ? t.rgb : t.rgb * t.a;
-    outColor = vec4(pre * uLight.rgb * uLight.a, t.a * uLight.a);
+    // a particle's alpha can be over 1 (its shader doubles it) and stops there; its colour over 1 keeps its full light
+    float a = min(t.a * light.a, 1.0);
+    outColor = vec4((pma ? t.rgb * light.a : t.rgb * a) * light.rgb, a);
   }
 }`;
 
@@ -1168,6 +1173,7 @@ export class Renderer {
     gl.attachShader(prog, mk(gl.FRAGMENT_SHADER, FRAG));
     gl.bindAttribLocation(prog, 0, "aPos");
     gl.bindAttribLocation(prog, 1, "aUv");
+    gl.bindAttribLocation(prog, 2, "aLight");
     gl.linkProgram(prog);
     if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error("program: " + gl.getProgramInfoLog(prog));
     this.prog = prog;
@@ -1183,6 +1189,17 @@ export class Renderer {
     gl.enableVertexAttribArray(1);
     gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.ibo);
+    // drawLit: position, texture place and light in each vertex
+    this.litVao = gl.createVertexArray();
+    this.litVbo = gl.createBuffer();
+    this.litIbo = gl.createBuffer();
+    gl.bindVertexArray(this.litVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.litVbo);
+    for (const [at, size, offset] of [[0, 2, 0], [1, 2, 8], [2, 4, 16]]) {
+      gl.enableVertexAttribArray(at);
+      gl.vertexAttribPointer(at, size, gl.FLOAT, false, 32, offset);
+    }
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.litIbo);
     gl.bindVertexArray(null);
     this.data = new Float32Array(1024);
     this.clipping = false;
@@ -1193,6 +1210,7 @@ export class Renderer {
     const gl = this.gl;
     gl.useProgram(this.prog);
     gl.bindVertexArray(this.vao);
+    gl.vertexAttrib4f(2, 1, 1, 1, 1);          // draw() gives its light as a uniform
     gl.enable(gl.BLEND);
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.CULL_FACE);
@@ -1227,13 +1245,33 @@ export class Renderer {
     gl.uniform4f(this.u.uLight, light[0], light[1], light[2], light[3]);
     if (dark) gl.uniform4f(this.u.uDark, dark[0], dark[1], dark[2], dark[3] === undefined ? 1 : dark[3]);
     gl.uniform1i(this.u.uFlags, (pma ? 1 : 0) | (dark ? 2 : 0));
+    this._blend(blend);
+    this._upload(verts, uvs, idx);
+  }
+
+  // many pieces with one texture and one blend mode in one call: data = x, y, u, v, r, g, b, a for each vertex
+  drawLit(tex, data, idx, blend) {
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.uniform4f(this.u.uLight, 1, 1, 1, 1);
+    gl.uniform1i(this.u.uFlags, 0);
+    this._blend(blend);
+    gl.bindVertexArray(this.litVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.litVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.DYNAMIC_DRAW);
+    gl.drawElements(gl.TRIANGLES, idx.length, gl.UNSIGNED_SHORT, 0);
+    gl.bindVertexArray(this.vao);
+  }
+
+  _blend(blend) {
+    const gl = this.gl;
     switch (blend) {
       case 1: gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ZERO, gl.ONE); break;
       case 2: gl.blendFuncSeparate(gl.DST_COLOR, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE); break;
       case 3: gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_COLOR, gl.ZERO, gl.ONE); break;
       default: gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     }
-    this._upload(verts, uvs, idx);
   }
 
   // later draws land only inside the polygon: it is cut into triangles and written into the stencil buffer
@@ -1266,7 +1304,8 @@ export class Renderer {
   }
 }
 
-export function loadTexture(gl, url) {
+// srgb: the texture unit turns the colours linear (particles.js blends in linear colour)
+export function loadTexture(gl, url, srgb = false) {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => {
@@ -1274,7 +1313,7 @@ export function loadTexture(gl, url) {
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+      gl.texImage2D(gl.TEXTURE_2D, 0, srgb ? gl.SRGB8_ALPHA8 : gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);

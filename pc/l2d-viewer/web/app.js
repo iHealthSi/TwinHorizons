@@ -68,7 +68,7 @@ async function pollUsage() {
 
 function badge(m) {
   // "Unused": nothing in the game loads it (usage.py: no table, prefab or card refers to it)
-  const spine = (m.format === "spine" ? '<span class="badge sp">Spine</span>' : m.format === "rig" ? '<span class="badge sp">Sprites</span>' : "") +
+  const spine = (m.format === "spine" ? '<span class="badge sp">Spine</span>' : m.format === "rig" ? '<span class="badge sp">Sprites</span>' : m.format === "image" ? '<span class="badge sp">Image</span>' : "") +
     (m.unused ? '<span class="badge un" title="No game table, screen or card loads this model">Unused</span>' : "");
   if (m.kind === "Live2D card") return '<span class="badge l2d">Live2D card</span>';
   if (m.kind === "Animated card") return '<span class="badge l2d">Animated card</span>' + spine;
@@ -148,6 +148,7 @@ async function openModel(key, keepLayers = false) {
     model = info.format === "rig" ? await RigModel.load(gl, info)
       : info.format === "spine" || info.format === "title" ? await SpineModel.load(gl, info)
       : await L2DModel.load(gl, info.base, info.model3, "/shaders/");
+    if (info.backdrop && model.loadBackdrop) await model.loadBackdrop(gl, info.backdrop);   // a skin's background
   } catch (e) {
     if (state.key === key) $("#empty").textContent = "Error loading " + key + ": " + (e && e.message || e);
     return;
@@ -177,7 +178,7 @@ async function openModel(key, keepLayers = false) {
   const c = model.canvasInfo(), lim = 3 * Math.max(c.w, c.h);
   state.scenery = model.drawableBoxes().filter((b) => Math.max(Math.abs(b.x0), Math.abs(b.x1), Math.abs(b.y0), Math.abs(b.y1)) > lim).map((b) => b.i);
   document.body.classList.toggle("spine", isSpine(model));
-  document.body.classList.toggle("titlescene", !!model.scene);
+  document.body.classList.toggle("titlescene", !!(model.scene || model.backdrop));
   document.body.classList.toggle("haslogo", !!(model.images && model.images.some((im) => im.logo)));
   document.body.classList.toggle("hasfx", !!model.particles);
   document.body.classList.toggle("hasaspect", hasAspect(model));
@@ -193,7 +194,7 @@ async function openModel(key, keepLayers = false) {
   const bor = info.extract && info.extract.borrowed;
   const donor = bor && state.catalog.models.find((m) => m.key === bor.from);
   const borLine = bor ? ` · clips of ${esc(donor ? donor.name : bor.from)} (${esc(bor.from.split("/")[1])})` : "";
-  const spLine = info.format === "rig" ? ` · Unity sprite rig (${info.extract.renderers} sprites, ${info.extract.animators} animators)` : info.spine ? ` · Spine ${esc(info.spine.spine)}` : "";
+  const spLine = info.still ? ` · still picture ${info.extract.width}x${info.extract.height}` : info.format === "rig" ? ` · Unity sprite rig (${info.extract.renderers} sprites, ${info.extract.animators} animators)` : info.spine ? ` · Spine ${esc(info.spine.spine)}` : "";
   $("#info").innerHTML = `<h2>${esc(meta.name)}</h2><div>${esc(meta.girlName)} · ${meta.key}${meta.card ? " · card " + meta.card : ""}${meta.kind ? " · " + esc(meta.kind) : ""}${borLine}${spLine}</div>`;
   $("#drivingRow").style.display = state.beh.idleR && state.beh.idleR.length ? "" : "none";
   renderPatches((info.extract && info.extract.patches) || []);
@@ -627,7 +628,7 @@ function applyOptions() {
   if (!m) return;
   m.physicsOn = $("#optPhysics").checked;
   m.hidden = new Set([...($("#optScenery").checked ? [] : state.scenery), ...state.userHidden]);
-  if (isSpine(m)) { m.showBackground = $("#optTitleBg").checked; m.showLogo = $("#optTitleLogo").checked; m.showEffects = $("#optTitleFx").checked; }
+  if (isSpine(m) || m.backdrop) { m.showBackground = $("#optTitleBg").checked; m.showLogo = $("#optTitleLogo").checked; m.showEffects = $("#optTitleFx").checked; }
   const bg = $("#optBg").value;
   stage.classList.toggle("checker", bg === "checker");
   stage.style.background = bg === "checker" ? "" : bg;
@@ -683,7 +684,7 @@ async function saveThumb(key, tries = 0) {
   // head-and-shoulders crop: top 45 % of the fitted box
   const url = contentPng(0.25);
   if (!url) return;
-  const r = await fetch("/api/thumb/" + state.key, { method: "POST", body: url });
+  const r = await fetch("/api/thumb/" + state.key, { method: "POST", headers: { "X-TH-GUI": "1" }, body: url });
   if (r.ok) { m.thumb = true; m.thumbV = Date.now(); renderList(); }
 }
 
@@ -708,7 +709,7 @@ $("#btnExport").onclick = async () => {
     body.background = $("#optTitleBg").checked; body.logo = $("#optTitleLogo").checked; body.effects = $("#optTitleFx").checked;
     if (hasAspect(state.model)) body.aspect = Number($("#optAspect").value);
   }
-  const job = await (await fetch("/api/export", { method: "POST", body: JSON.stringify(body) })).json();
+  const job = await (await fetch("/api/export", { method: "POST", headers: { "X-TH-GUI": "1" }, body: JSON.stringify(body) })).json();
   if (job.error) { box.className = "bad"; setBar(100, "Export not started", job.error); finish(); return; }
   // stages: setup 0-3 %, measure and warm-up 3-20 % (length unknown: moving bar), frames 20-80 %, encode 80-95 %, checks 95-100 %
   const progress = (log) => {
@@ -736,7 +737,7 @@ $("#btnExport").onclick = async () => {
       $("#jfile").textContent = j.report.webm;
       $("#jDownload").href = j.out + n; $("#jDownload").setAttribute("download", n);
       $("#jReveal").onclick = async () => {
-        const r = await fetch("/api/reveal", { method: "POST", body: JSON.stringify({ id: job.id }) });
+        const r = await fetch("/api/reveal", { method: "POST", headers: { "X-TH-GUI": "1" }, body: JSON.stringify({ id: job.id }) });
         if (!r.ok) $("#jsub").textContent = "Could not open Explorer: " + ((await r.json()).error || r.status);
       };
       $("#jdone").hidden = false;
@@ -756,7 +757,7 @@ const SECONDS_PER_MODEL = 1.3;   // measured: 0.8 s for a card model, about 8 s 
 let settingsPoll = null, wasRunning = false;
 
 async function postJson(url, body) {
-  const r = await fetch(url, { method: "POST", body: JSON.stringify(body || {}) });
+  const r = await fetch(url, { method: "POST", headers: { "X-TH-GUI": "1" }, body: JSON.stringify(body || {}) });
   return { ok: r.ok, data: await r.json() };
 }
 

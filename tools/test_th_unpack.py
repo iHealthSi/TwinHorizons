@@ -239,6 +239,102 @@ def test_refusals():
     return 'wrong password, a code without the new key, a changed byte and another publisher are refused'
 
 
+def test_pack_limits_and_clean_errors():
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        (t / 'a.thp').write_bytes(b'x')
+        (t / 'release.thp').write_bytes(b'y')
+        out = t / 'o.thpack'
+
+        def refused(call):
+            try:
+                call()
+            except SystemExit as e:
+                return str(e.code)
+            return None
+
+        assert refused(lambda: tp.write_pack(t, ['a.thp'], '', 1, False, out))
+        assert refused(lambda: tp.write_pack(t, ['a.thp'], 'r' * 65, 1, False, out))
+        assert refused(lambda: tp.write_pack(t, ['a.thp', 'a.thp'], 'r', 1, False, out))
+        assert refused(lambda: tp.write_pack(t, ['a.thp'] * 10001, 'r', 1, False, out))
+        tp.write_pack(t, ['a.thp'], 'r' * 64, 1, False, out)
+        assert tp.read_pack(out)['release'] == 'r' * 64
+        # a damaged header is a clean refusal, never a struct.error or a huge loop
+        good = out.read_bytes()
+        digest = b'\0' * 32
+        head = lambda kind, rid, count: tp.PACK_MAGIC + tp.struct.pack('>IBH', 1, kind, len(rid)) + rid + tp.struct.pack('>I', count)
+        row = tp.struct.pack('>H', 5) + b'a.thp' + tp.struct.pack('>Q', 0) + digest
+        bad = {'empty': b'', 'magic-only': tp.PACK_MAGIC, 'cut-in-fixed': good[:9], 'cut-in-row': good[:len(good) - 40],
+               'kind-2': head(2, b'r', 1) + row, 'no-release': head(0, b'', 1) + row, 'long-release': head(0, b'r' * 65, 1) + row,
+               'count-0': head(0, b'r', 0), 'count-huge': head(0, b'r', 4294967295) + row,
+               'count-10001': head(0, b'r', 10001) + row, 'duplicate': head(0, b'r', 2) + row + row,
+               'size-huge': head(0, b'r', 1) + tp.struct.pack('>H', 5) + b'a.thp' + tp.struct.pack('>Q', (1 << 36) + 1) + digest}
+        for name, data in bad.items():
+            path = t / ('bad-%s.thpack' % name)
+            path.write_bytes(data)
+            for check in (True, False):
+                msg = refused(lambda: tp.read_pack(path, check=check))
+                assert msg, (name, check)
+    return 'write_pack and read_pack keep the loader limits (release 1-64 bytes, 1-10000 files, kind, duplicates, size); damaged headers refuse cleanly'
+
+
+def test_csv_cells_and_device_key():
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        log = t / 'log.csv'
+        for i, bad in enumerate(('=1+1', '+1', '-1', '@x', '\tx', '\rx')):
+            tp.log_activation(log, bad, 'dev', {b'\0' * 8: b'k' * 32}, '', 'pc')
+            name = list(csv.reader(open(log, newline='', encoding='utf8')))[-1][1]
+            assert name == "'" + bad, (bad, name)
+            assert tp.csv_text(name) == bad, (bad, name)       # activate-all reads the name back unchanged
+        tp.log_activation(log, 'Plain name', 'dev', {b'\0' * 8: b'k' * 32}, '', 'pc')
+        assert list(csv.reader(open(log, newline='', encoding='utf8')))[-1][1] == 'Plain name'
+        keys = {b'\0' * 8: b'k' * 32}
+
+        def code_of(public):
+            return 'THD1-' + tp.b64url(public.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo))
+
+        from cryptography.hazmat.primitives.asymmetric import ec
+        weak = code_of(rsa.generate_private_key(public_exponent=65537, key_size=1024).public_key())
+        curve = code_of(ec.generate_private_key(ec.SECP256R1()).public_key())
+        strong = code_of(rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key())
+        for fn in (lambda c: tp.activation(c, keys, 'n'), lambda c: tp.activation3(c, '', keys, 'n')):
+            for bad in (weak, curve, 'THD1-' + tp.b64url(b'not a key')):
+                try:
+                    fn(bad)
+                except SystemExit as e:
+                    assert 'device code' in str(e.code), e.code
+                else:
+                    raise AssertionError('accepted a bad device key')
+            fn(strong)
+    return 'log cells that start with = + - @ TAB CR get a leading quote; a device code must hold an RSA key of 2048 bits or more'
+
+
+def test_safe_parts_and_state_save():
+    for bad in ('CON', 'nul', 'dir/NUL.txt', 'a/com1.bin', 'LPT9.x.y', 'x/aux', 'a.', 'a /b', 'dir/b ', 'dir./b'):
+        try:
+            tu.safe_parts(bad)
+        except SystemExit:
+            continue
+        raise AssertionError('accepted ' + bad)
+    for good in ('a.txt', 'dir/b.bin', 'console.txt', 'COM10', 'COM', 'nullable/x', 'com1x.txt'):
+        assert tu.safe_parts(good) == good.split('/')
+    with tempfile.TemporaryDirectory() as tmp:
+        game = Path(tmp)
+        st = tu.State(game)
+        st.rows = {'a': [1, 2, 'x']}
+        replaced = []
+        real = tu.os.replace
+        tu.os.replace = lambda a, b: (replaced.append((Path(a).name, Path(b).name)), real(a, b))[1]
+        try:
+            st.save()
+        finally:
+            tu.os.replace = real
+        assert replaced == [(tu.STATE + '.tmp', tu.STATE)], replaced
+        assert sorted(p.name for p in game.iterdir()) == [tu.STATE] and tu.State(game).rows == {'a': [1, 2, 'x']}
+    return 'safe_parts refuses Windows device names and a trailing dot or space; State.save writes a .tmp file and renames it'
+
+
 TESTS = [v for k, v in sorted(globals().items(), key=lambda kv: kv[1].__code__.co_firstlineno
                                 if callable(kv[1]) and hasattr(kv[1], '__code__') else 0) if k.startswith('test_')]
 

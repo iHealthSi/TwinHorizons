@@ -1,6 +1,6 @@
 """Twin Horizons pack tool: content keys, encrypted .thp files, activations, release folders.
 
-Format and rules: docs/design.md. Needs Python 3.10+ and the `cryptography` package.
+Needs Python 3.10+ and the `cryptography` package.
 
 Keys: every release gets a new content key (keygen). New and changed files of a release are encrypted with it;
 files kept from earlier releases keep their key. The key folder holds every key; an activation carries all of them.
@@ -17,7 +17,7 @@ Commands:
   extra         --input DIR --id ID --label TEXT --key FILE --sign P12 --password FILE --out FILE.thpack
                                              an extra file (THX1): an optional folder of files for the PC tools,
                                              encrypted with --key and signed; the loader refuses it
-  release       --input DIR --keys DIR --key FILE --sign P12 --password FILE --out DIR [--previous DIR]
+  release       --input DIR --keys DIR --key FILE --sign P12 --password FILE --out DIR [--previous DIR] [--apk-base APK ...]
                                              build a release folder; --key is this release's new key
   pack          --folder DIR --out FILE.thpack [--update]
                                              the release file players get: release.thp and the .thp files of a release
@@ -48,11 +48,12 @@ import shutil
 import struct
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -64,11 +65,16 @@ EXTRA_MAGIC = b'THX1'
 PC_INFO = b'twin-horizons pc slot v1'
 PC_KDF = (17, 8, 1)          # scrypt N = 2**17, r = 8, p = 1: 128 MiB, about a second on a PC
 PACK_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,95}\.thp')
+MAX_ENTRIES = 10000          # the same limits as the loader's ReleaseFile.java
+MAX_RELEASE_LEN = 64
+MAX_FILE_SIZE = 1 << 36
+MIN_RSA_BITS = 2048
 HEADER = 48
 CHUNK_LOG2 = 20
 INFO = b'twin-horizons pack v1'
 MAX_PACK = 180 * 1024 * 1024
 PACK_TARGET = 170 * 1024 * 1024
+RECUT_TARGET = 32 * 1024 * 1024  # packs cut again on an update: a later change of one file there sends 32 MB, not 170
 ZIP_TIME = (2020, 1, 1, 0, 0, 0)
 
 
@@ -212,13 +218,24 @@ def unb64url(text):
     return base64.urlsafe_b64decode(text + '=' * (-len(text) % 4))
 
 
+def device_key(device_code):
+    """The RSA public key of a THD1 device code (after the prefix): refuses other key types and keys under 2048 bits."""
+    try:
+        key = serialization.load_der_public_key(unb64url(device_code[5:]))
+    except Exception:
+        sys.exit('the device code is not a valid key')
+    if not isinstance(key, rsa.RSAPublicKey) or key.key_size < MIN_RSA_BITS:
+        sys.exit(f'the device code must hold an RSA key of at least {MIN_RSA_BITS} bits')
+    return key
+
+
 def activation(device_code, keys, name):
     """THA2: RSA-OAEP (SHA-256, MGF1 SHA-1) seals a one-time AES key for the phone's device key; AES-256-GCM
-    carries 02 | key count | (key id 8, key 32) per key | name (UTF-8, at most 64 bytes). docs/design.md."""
+    carries 02 | key count | (key id 8, key 32) per key | name (UTF-8, at most 64 bytes)."""
     device_code = ''.join(device_code.split())
     if not device_code.startswith('THD1-'):
         sys.exit('a device code starts with THD1-')
-    public = serialization.load_der_public_key(unb64url(device_code[5:]))
+    public = device_key(device_code)
     if not 0 < len(keys) < 256:
         sys.exit('an activation carries 1 to 255 keys')
     ring = b'\x02' + bytes([len(keys)]) + b''.join(kid + key for kid, key in sorted(keys.items())) + name.encode('utf8')[:64]
@@ -279,7 +296,7 @@ def activation3(device_code, pc_id, keys, name):
         device_code = ''.join(device_code.split())
         if not device_code.startswith('THD1-'):
             sys.exit('a device code starts with THD1-')
-        public = serialization.load_der_public_key(unb64url(device_code[5:]))
+        public = device_key(device_code)
         flags |= 1
         parts += public.encrypt(ring_key, padding.OAEP(mgf=padding.MGF1(hashes.SHA1()), algorithm=hashes.SHA256(), label=None))
     if pc_id:
@@ -384,12 +401,24 @@ def thp_key_id(path):
 def reuse(prev_dir, out, name, thp_sha):
     """Copy an unchanged encrypted file of the previous release folder into this one."""
     target = out / name
-    if target.is_file() and sha_file(target) == thp_sha:
-        return
     source = prev_dir / name if prev_dir else None
-    if source is None or not source.is_file() or sha_file(source) != thp_sha:
+    if source is None or not source.is_file():
+        if target.is_file() and sha_file(target) == thp_sha:
+            return
+        sys.exit(f'{name}: kept from the previous release, but not found in {prev_dir}')
+    if target.is_file() and target.stat().st_size == source.stat().st_size and sha_file(target) == thp_sha:
+        return
+    # One read: copy and hash at the same time (was: hash the source, then copy it).
+    h = hashlib.sha256()
+    temp = target.with_name(target.name + '.part')
+    with open(source, 'rb') as f, open(temp, 'wb') as o:
+        for block in iter(lambda: f.read(1 << 22), b''):
+            h.update(block)
+            o.write(block)
+    if h.hexdigest() != thp_sha:
+        temp.unlink()
         sys.exit(f'{name}: kept from the previous release, but not found unchanged in {prev_dir}')
-    shutil.copyfile(source, target)
+    os.replace(temp, target)
 
 
 def reuse_or_encrypt(key, keys, prev_dir, out, name, plain_path):
@@ -404,9 +433,24 @@ def reuse_or_encrypt(key, keys, prev_dir, out, name, plain_path):
     return False
 
 
+def hot_files(rows, previous):
+    """Files that changed once change again (patched Lua, version data, patched images). Hot: every file the previous
+    release marked hot, and every file that is new or changed since the previous release."""
+    if not previous:
+        return set()
+    old = {p: s for pack in previous.get('packs', []) for p, s in pack['files'].items()}
+    hot = set(previous.get('hotFiles', []))
+    hot.update(r['path'] for r in rows if old.get(r['path']) != r['sha256'])
+    return hot & {r['path'] for r in rows}
+
+
 def plan_packs(rows, previous):
-    """Keep every previous pack whose files are all still wanted with the same content; pack the rest anew."""
+    """Keep every previous pack whose files are all still wanted with the same content; pack the rest anew.
+    Hot files (hot_files) go into their own small packs, so the next change of one of them sends a few MB and not a
+    whole 170 MB pack of unchanged files. A kept pack that still holds a hot file stays as it is until that file
+    changes; then the pack is cut again once, without its hot files. Returns kept packs, new groups, hot paths."""
     wanted = {r['path']: r for r in rows}
+    hot = hot_files(rows, previous)
     kept, used = [], set()
     for pack in (previous or {}).get('packs', []):
         members = pack['files']
@@ -414,18 +458,21 @@ def plan_packs(rows, previous):
             kept.append(pack)
             used.update(members)
     rest = sorted((r for r in rows if r['path'] not in used), key=lambda r: r['path'])
-    groups, current, size = [], [], 0
-    for r in rest:
-        if r['size'] + 1024 > MAX_PACK:
-            sys.exit(f'{r["path"]}: one file larger than a pack')
-        if current and size + r['size'] + 1024 > PACK_TARGET:
+    groups = []
+    target = RECUT_TARGET if previous else PACK_TARGET
+    for part in ([r for r in rest if r['path'] in hot], [r for r in rest if r['path'] not in hot]):
+        current, size = [], 0
+        for r in part:
+            if r['size'] + 1024 > MAX_PACK:
+                sys.exit(f'{r["path"]}: one file larger than a pack')
+            if current and size + r['size'] + 1024 > target:
+                groups.append(current)
+                current, size = [], 0
+            current.append(r)
+            size += r['size'] + 1024
+        if current:
             groups.append(current)
-            current, size = [], 0
-        current.append(r)
-        size += r['size'] + 1024
-    if current:
-        groups.append(current)
-    return kept, groups
+    return kept, groups, hot
 
 
 def cmd_release(a):
@@ -449,12 +496,34 @@ def cmd_release(a):
         sys.exit('game.json signerSha256: 64 hex digits (SHA-256 of the game signing certificate)')
     data = src / 'data'
     rows = []
+    # Hash cache: a file whose size and change time match the last run keeps its SHA-256 (the data folder is
+    # gigabytes; only a few files change between releases). --no-hash-cache reads every file.
+    cache_path = src / '.sha-cache.json'
+    cache = {}
+    if not a.no_hash_cache and cache_path.is_file():
+        try:
+            cache = json.loads(cache_path.read_text(encoding='utf8'))
+        except ValueError:
+            cache = {}
+    fresh, hashed = {}, 0
+    # A file changed in the last 3 s may change again within the same time stamp: hash it, but do not cache it.
+    young = time.time_ns() - 3_000_000_000
     for p in sorted(data.rglob('*')):
         if p.is_file():
             rel = p.relative_to(data).as_posix()
-            rows.append({'path': rel, 'size': p.stat().st_size, 'sha256': sha_file(p)})
-    print(f'data: {len(rows)} files, {sum(r["size"] for r in rows) / 1e9:.2f} GB', flush=True)
-    kept, groups = plan_packs(rows, previous)
+            st = p.stat()
+            hit = cache.get(rel)
+            if hit and hit[0] == st.st_size and hit[1] == st.st_mtime_ns:
+                digest = hit[2]
+            else:
+                digest, hashed = sha_file(p), hashed + 1
+            if st.st_mtime_ns < young:
+                fresh[rel] = [st.st_size, st.st_mtime_ns, digest]
+            rows.append({'path': rel, 'size': st.st_size, 'sha256': digest})
+    cache_path.write_text(json.dumps(fresh), encoding='utf8')
+    print(f'data: {len(rows)} files, {sum(r["size"] for r in rows) / 1e9:.2f} GB ({hashed} read, the rest from the '
+          f'hash cache)', flush=True)
+    kept, groups, hot = plan_packs(rows, previous)
     packs, files_by_path = [], {}
     for pack in kept:
         packs.append(dict({k: pack[k] for k in ('id', 'size', 'sha256', 'file', 'thpSha256', 'files')},
@@ -505,6 +574,21 @@ def cmd_release(a):
     gname = 'g-' + apk_sha[:16] + '.thp'
     reuse_or_encrypt(key, keys, prev_dir, out, gname, apk)
     names.append(gname)
+    # One delta from each older game APK a player may have installed (--apk-base): an update then carries a few MB
+    # in place of the whole APK. The loader picks the delta whose source is the installed APK.
+    deltas = []
+    with tempfile.TemporaryDirectory(dir=out, prefix='.delta-') as temp:
+        for base in sorted({sha_file(Path(b)): Path(b) for b in (a.apk_base or [])}.items()):
+            base_sha, base_path = base
+            if base_sha == apk_sha:
+                continue
+            plain = Path(temp) / 'delta.bin'
+            plain.write_bytes(apk_delta(base_path, apk))
+            dname = f'd-{base_sha[:16]}-{apk_sha[:16]}.thp'
+            reuse_or_encrypt(key, keys, prev_dir, out, dname, plain)
+            deltas.append({'file': dname, 'sourceSha256': base_sha, 'size': plain.stat().st_size, 'sha256': sha_file(plain)})
+            names.append(dname)
+            print(f'delta {dname} ({deltas[-1]["size"] / 1e6:.1f} MB from {base_path.name})', flush=True)
     manifest_bytes = json.dumps(manifest, separators=(',', ':'), ensure_ascii=False).encode('utf8')
     body = {
         'release': info['release'], 'sequence': info['sequence'],
@@ -514,6 +598,10 @@ def cmd_release(a):
         'manifestSignature': base64.b64encode(sign(private, manifest_bytes)).decode('ascii'),
         'files': sorted(names),
     }
+    if deltas:
+        body['apkDeltas'] = deltas
+    if a.min_loader_code:
+        body['minLoader'] = {'versionCode': a.min_loader_code, 'version': a.min_loader_version or ''}
     body_bytes = json.dumps(body, separators=(',', ':')).encode('utf8')
     index = json.dumps({'format': 'twin-horizons-release', 'version': 1,
                         'body': base64.b64encode(body_bytes).decode('ascii'),
@@ -527,25 +615,127 @@ def cmd_release(a):
         'built': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
         'game': body['game'], 'serverPayload': manifest['serverPayload'], 'packs': packs,
         'folder': body['files'], 'newSincePrevious': new, 'remove': manifest['remove'],
-        'shipped': sorted(shipped | wanted)}, indent=1), encoding='utf8')
+        'shipped': sorted(shipped | wanted), 'hotFiles': sorted(hot), 'apkDeltas': deltas}, indent=1), encoding='utf8')
     print(json.dumps({'release': info['release'], 'files': len(body['files']) + 1, 'newFiles': new[:5] + (['…'] if len(new) > 5 else []),
                       'newCount': len(new), 'out': str(out)}, indent=1))
 
 
+# ---------- game app deltas (THD1) ----------
+# A new game APK differs from an older one in a few MB (dex files, lua.u, signature), not in its 280 MB of native
+# libraries. A delta keeps every unchanged member's bytes as a copy from the APK installed on the phone; everything else
+# is sent. The loader rebuilds the new APK and installs it only when its SHA-256 equals the signed one.
+# THD1 (big-endian): magic, source SHA-256 (32 bytes), target SHA-256 (32), u64 target size, u32 op count, ops,
+# then the sent bytes in op order. Op: u8 0 + u64 offset + u64 length (copy from the installed APK), or u8 1 +
+# u64 length (the next sent bytes).
+DELTA_MAGIC = b'THD1'
+MAX_DELTA_OPS = 100000
+
+
+def member_spans(path):
+    """name -> (offset of the member's data, compressed size, method, CRC) for every member with data."""
+    out = {}
+    with zipfile.ZipFile(path) as z, open(path, 'rb') as f:
+        for row in z.infolist():
+            f.seek(row.header_offset)
+            head = f.read(30)
+            if head[:4] != b'PK\x03\x04':
+                raise ValueError(f'{path}: bad local header of {row.filename}')
+            n, m = struct.unpack_from('<HH', head, 26)
+            if row.compress_size:
+                out[row.filename] = (row.header_offset + 30 + n + m, row.compress_size, row.compress_type, row.CRC)
+    return out
+
+
+def apk_delta(base, target):
+    """THD1 bytes that rebuild `target` from `base`."""
+    old, new = member_spans(base), member_spans(target)
+    old_bytes, new_bytes = Path(base).read_bytes(), Path(target).read_bytes()
+    copies = []
+    for name, (off, length, method, crc) in new.items():
+        prior = old.get(name)
+        if prior and prior[1:] == (length, method, crc) and old_bytes[prior[0]:prior[0] + length] == new_bytes[off:off + length]:
+            copies.append((off, length, prior[0]))
+    ops, sent, pos = [], [], 0
+    for off, length, src in sorted(copies):
+        if off < pos:
+            raise ValueError('overlapping members in the new APK')
+        if off > pos:
+            ops.append([1, off - pos]); sent.append(new_bytes[pos:off])
+        if ops and ops[-1][0] == 0 and ops[-1][1] + ops[-1][2] == src:
+            ops[-1][2] += length
+        else:
+            ops.append([0, src, length])
+        pos = off + length
+    if pos < len(new_bytes):
+        ops.append([1, len(new_bytes) - pos]); sent.append(new_bytes[pos:])
+    if len(ops) > MAX_DELTA_OPS:
+        raise ValueError('too many delta operations')
+    head = DELTA_MAGIC + hashlib.sha256(old_bytes).digest() + hashlib.sha256(new_bytes).digest()
+    head += struct.pack('>QI', len(new_bytes), len(ops))
+    head += b''.join(struct.pack('>BQQ', 0, op[1], op[2]) if op[0] == 0 else struct.pack('>BQ', 1, op[1]) for op in ops)
+    return head + b''.join(sent)
+
+
+def apply_delta(base, delta):
+    """Reference rebuild (the loader's ApkDelta.java does the same): new APK bytes, checked against the header."""
+    if delta[:4] != DELTA_MAGIC or len(delta) < 80:
+        raise ValueError('not a THD1 delta')
+    source, target = delta[4:36], delta[36:68]
+    size, count = struct.unpack_from('>QI', delta, 68)
+    if count > MAX_DELTA_OPS:
+        raise ValueError('too many delta operations')
+    old = Path(base).read_bytes()
+    if hashlib.sha256(old).digest() != source:
+        raise ValueError('the delta is for another APK')
+    at, ops = 80, []
+    for _ in range(count):
+        kind = delta[at]
+        if kind == 0:
+            ops.append(struct.unpack_from('>BQQ', delta, at)); at += 17
+        elif kind == 1:
+            ops.append(struct.unpack_from('>BQ', delta, at)); at += 9
+        else:
+            raise ValueError('unknown delta operation')
+    out = bytearray()
+    for op in ops:
+        if op[0] == 0:
+            if op[1] + op[2] > len(old):
+                raise ValueError('copy outside the installed APK')
+            out += old[op[1]:op[1] + op[2]]
+        else:
+            if at + op[1] > len(delta):
+                raise ValueError('delta cut short')
+            out += delta[at:at + op[1]]; at += op[1]
+    if at != len(delta) or len(out) != size or hashlib.sha256(out).digest() != target:
+        raise ValueError("rebuilt APK differs from the delta's target")
+    return bytes(out)
+
+
 # ---------- the release file (.thpack) ----------
 
-def write_pack(folder, names, release, sequence, update, out, magic=PACK_MAGIC):
+def write_pack(folder, names, release, sequence, update, out, magic=PACK_MAGIC, min_loader=0):
     """THR1: magic, u32 sequence, u8 kind (0 full, 1 update), u16+UTF-8 release id, u32 count, then per file u16+name,
     u64 size, SHA-256; then the files' bytes in the same order. Big-endian. release.thp comes last.
-    An extra file has the same layout with magic THX1 (the loader refuses it): sequence 0, kind 0, its id."""
+    An extra file has the same layout with magic THX1 (the loader refuses it): sequence 0, kind 0, its id.
+    min_loader > 0: kind 2 (full) or 3 (update), and a u32 after the kind byte: the lowest loader versionCode that can use
+    the file. Loaders before 0.0.7 refuse kinds above 1 with "Unknown release file version: update the loader"; newer
+    loaders compare the number with their own before they unpack anything. The signed release says it too (minLoader)."""
     names = sorted(n for n in names if n != 'release.thp') + ['release.thp']
     for n in names:
         if not PACK_NAME.fullmatch(n) or '..' in n:
             sys.exit(f'{n}: not a plain .thp file name')
         if not (folder / n).is_file():
             sys.exit(f'{folder / n}: missing')
+        if (folder / n).stat().st_size > MAX_FILE_SIZE:
+            sys.exit(f'{n}: larger than {MAX_FILE_SIZE} bytes')
     rid = release.encode('utf8')
-    head = magic + struct.pack('>IBH', sequence, 1 if update else 0, len(rid)) + rid + struct.pack('>I', len(names))
+    if not 0 < len(rid) <= MAX_RELEASE_LEN:
+        sys.exit(f'the release id must be 1 to {MAX_RELEASE_LEN} UTF-8 bytes')
+    if len(names) > MAX_ENTRIES or len(set(names)) != len(names):
+        sys.exit(f'a release file holds 1 to {MAX_ENTRIES} different files')
+    kind = (1 if update else 0) + (2 if min_loader else 0)
+    head = magic + struct.pack('>IB', sequence, kind) + (struct.pack('>I', min_loader) if min_loader else b'')
+    head += struct.pack('>H', len(rid)) + rid + struct.pack('>I', len(names))
     tmp = out.with_name(out.name + '.tmp')
     slots, total = [], 0
     with open(tmp, 'w+b') as o:
@@ -571,24 +761,50 @@ def write_pack(folder, names, release, sequence, update, out, magic=PACK_MAGIC):
     return names, total
 
 
+def read_exact(f, n, path):
+    data = f.read(n)
+    if len(data) != n:
+        raise SystemExit(f'{path}: cut short (damaged header)')
+    return data
+
+
 def read_pack(path, check=True):
     """Header of a THR1 (or THX1 extra) file and every file's (offset, size); checks every SHA-256 and the total
-    length (check=False: the header only, for a quick look)."""
+    length (check=False: the header only, for a quick look). Refuses what the loader refuses."""
     with open(path, 'rb') as f:
         magic = f.read(4)
         if magic not in (PACK_MAGIC, EXTRA_MAGIC):
             raise SystemExit(f'{path}: not a release file')
-        sequence, kind, n = struct.unpack('>IBH', f.read(7))
-        release = f.read(n).decode('utf8')
-        (count,) = struct.unpack('>I', f.read(4))
-        rows = []
+        sequence, kind = struct.unpack('>IB', read_exact(f, 5, path))
+        if kind > 3:
+            raise SystemExit(f'{path}: damaged header')
+        min_loader = struct.unpack('>I', read_exact(f, 4, path))[0] if kind >= 2 else 0
+        (n,) = struct.unpack('>H', read_exact(f, 2, path))
+        if not 0 < n <= MAX_RELEASE_LEN:
+            raise SystemExit(f'{path}: damaged header')
+        try:
+            release = read_exact(f, n, path).decode('utf8')
+        except UnicodeDecodeError:
+            raise SystemExit(f'{path}: damaged header')
+        (count,) = struct.unpack('>I', read_exact(f, 4, path))
+        if not 0 < count <= MAX_ENTRIES:
+            raise SystemExit(f'{path}: damaged header (file count)')
+        rows, seen = [], set()
         for _ in range(count):
-            (n,) = struct.unpack('>H', f.read(2))
-            name = f.read(n).decode('ascii')
-            if not PACK_NAME.fullmatch(name) or '..' in name:
+            (n,) = struct.unpack('>H', read_exact(f, 2, path))
+            if not 0 < n <= 128:
+                raise SystemExit(f'{path}: damaged header')
+            try:
+                name = read_exact(f, n, path).decode('ascii')
+            except UnicodeDecodeError:
+                raise SystemExit(f'{path}: damaged header')
+            if not PACK_NAME.fullmatch(name) or '..' in name or name in seen:
                 raise SystemExit(f'{path}: not a plain .thp file name: {name!r}')
-            (size,) = struct.unpack('>Q', f.read(8))
-            rows.append((name, size, f.read(32)))
+            seen.add(name)
+            (size,) = struct.unpack('>Q', read_exact(f, 8, path))
+            if size > MAX_FILE_SIZE:
+                raise SystemExit(f'{path}: {name} is too large')
+            rows.append((name, size, read_exact(f, 32, path)))
         entries, offset = {}, f.tell()
         if not check:
             for name, size, digest in rows:
@@ -596,7 +812,7 @@ def read_pack(path, check=True):
                 offset += size
             if os.path.getsize(path) != offset:
                 raise SystemExit(f'{path}: wrong length (cut short or extended)')
-            return {'release': release, 'sequence': sequence, 'update': kind == 1, 'entries': entries,
+            return {'release': release, 'sequence': sequence, 'update': kind in (1, 3), 'minLoader': min_loader, 'entries': entries,
                     'extra': magic == EXTRA_MAGIC}
         for name, size, digest in rows:
             h, left = hashlib.sha256(), size
@@ -612,7 +828,7 @@ def read_pack(path, check=True):
             offset += size
         if f.read(1):
             raise SystemExit(f'{path}: extra bytes at the end')
-    return {'release': release, 'sequence': sequence, 'update': kind == 1, 'entries': entries,
+    return {'release': release, 'sequence': sequence, 'update': kind in (1, 3), 'minLoader': min_loader, 'entries': entries,
             'extra': magic == EXTRA_MAGIC}
 
 
@@ -639,7 +855,7 @@ def cmd_pack(a):
     folder, out = Path(a.folder), Path(a.out)
     index = json.loads((folder / 'index.json').read_text(encoding='utf8'))
     names = index['newSincePrevious'] if a.update else index['folder']
-    names, total = write_pack(folder, names, index['release'], index['sequence'], a.update, out)
+    names, total = write_pack(folder, names, index['release'], index['sequence'], a.update, out, min_loader=a.min_loader)
     print(json.dumps({'release': index['release'], 'kind': 'update' if a.update else 'full', 'files': len(names),
                       'bytes': out.stat().st_size, 'payload': total, 'out': str(out)}, indent=1))
 
@@ -687,6 +903,8 @@ def cmd_verify(a):
         s = manifest['serverPayload']
         expected[s['pack'] + '.thp'] = (s['size'], s['sha256'])
     expected[body['game']['file']] = (body['game']['size'], body['game']['sha256'])
+    for d in body.get('apkDeltas', []):
+        expected[d['file']] = (d['size'], d['sha256'])
     if set(expected) != set(body['files']):
         raise SystemExit('release file list differs from the manifest')
     absent = sorted(n for n in expected if n not in present)
@@ -739,7 +957,7 @@ def cmd_extra(a):
             for p in sorted(src.rglob('*')) if p.is_file()]
     if not rows:
         sys.exit(f'{src}: no files')
-    _, groups = plan_packs(rows, None)
+    _, groups, _ = plan_packs(rows, None)
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent, prefix='.extra-') as temp:
         temp, packs = Path(temp), []
@@ -772,6 +990,19 @@ def device_of(device_code, pc_id):
     return 'pc-' + hashlib.sha256(parse_pc_id(pc_id)[2]).hexdigest()[:13]
 
 
+FORMULA_START = ('=', '+', '-', '@', '\t', '\r')
+
+
+def csv_cell(text):
+    """A spreadsheet runs a cell that starts with = + - @ TAB or CR as a formula: a leading quote makes it text."""
+    return "'" + text if text[:1] in FORMULA_START else text
+
+
+def csv_text(cell):
+    """The text csv_cell wrote: without the quote it added (a player name never starts with a quote, see activate)."""
+    return cell[1:] if cell[:1] == "'" and cell[1:2] in FORMULA_START else cell
+
+
 def log_activation(log, name, device, keys, device_code, pc_id=''):
     log = Path(log)
     if log.is_file():
@@ -791,8 +1022,8 @@ def log_activation(log, name, device, keys, device_code, pc_id=''):
         w = csv.writer(f)
         if new:
             w.writerow(LOG_FIELDS)
-        w.writerow([datetime.date.today().isoformat(), name, device, ' '.join(sorted(k.hex() for k in keys)),
-                    ''.join((device_code or '').split()), ''.join((pc_id or '').split())])
+        w.writerow([csv_cell(c) for c in (datetime.date.today().isoformat(), name, device, ' '.join(sorted(k.hex() for k in keys)),
+                                         ''.join((device_code or '').split()), ''.join((pc_id or '').split()))])
 
 
 def player_code(device_code, pc_id, keys, name):
@@ -821,9 +1052,17 @@ def main():
     for flag in ('--input', '--keys', '--key', '--sign', '--password', '--out'):
         s.add_argument(flag, required=True)
     s.add_argument('--previous')
+    s.add_argument('--no-hash-cache', action='store_true', help='read every data file (default: reuse the SHA-256 of '
+                   'files whose size and change time match the last run, kept in <input>/.sha-cache.json)')
+    s.add_argument('--min-loader-code', type=int, default=0, help='lowest loader versionCode that can use this release '
+                   '(signed; the loader refuses the release with a "get the newest loader" message)')
+    s.add_argument('--min-loader-version', help='that loader\'s versionName, for the message')
+    s.add_argument('--apk-base', action='append', help='an older game APK players may have installed: adds a delta '
+                   'from it to this release\'s APK (repeat for each)')
     s = sub.add_parser('pack')
     s.add_argument('--folder', required=True); s.add_argument('--out', required=True)
     s.add_argument('--update', action='store_true')
+    s.add_argument('--min-loader', type=int, default=0, help='lowest loader versionCode (header; kinds 2 and 3)')
     s = sub.add_parser('verify')
     where = s.add_mutually_exclusive_group(required=True)
     where.add_argument('--folder'); where.add_argument('--pack')
@@ -845,6 +1084,8 @@ def main():
     elif a.cmd == 'activate':
         if not (a.device_code or a.pc_id):
             sys.exit('give --device-code (phone), --pc-id (PC), or both')
+        if a.name[:1] in FORMULA_START + ("'",):
+            sys.exit('--name must not start with = + - @ \' or a tab: the activation log is a spreadsheet file')
         keys = load_keys(a.keys)
         code = player_code(a.device_code, a.pc_id, keys, a.name)
         if a.log:
@@ -862,9 +1103,10 @@ def main():
         lines = []
         for row in latest.values():
             dc, pc = row.get('deviceCode') or '', row.get('pcId') or ''
-            code = player_code(dc, pc, keys, row['name'])
-            log_activation(a.log, row['name'], device_of(dc, pc), keys, dc, pc)
-            lines.append(f'{row["name"]}\t{code}')
+            name = csv_text(row['name'])
+            code = player_code(dc, pc, keys, name)
+            log_activation(a.log, name, device_of(dc, pc), keys, dc, pc)
+            lines.append(f'{name}\t{code}')
         Path(a.out).write_text('\n'.join(lines) + '\n', encoding='utf8')
         print(json.dumps({'phones': len(lines), 'keys': len(keys), 'codes': str(Path(a.out))}))
     elif a.cmd == 'release':

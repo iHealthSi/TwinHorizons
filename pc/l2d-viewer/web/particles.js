@@ -2,11 +2,12 @@
 // light rays and haze. Own code, written from the module data the exporter writes; it runs the subset those systems
 // use: rate and burst emission, box / cone / sphere shapes, start values (constant, curve, random between two),
 // gravity, velocity over lifetime, limit velocity (dampen), size, rotation and colour over lifetime, texture sheet
-// frames, billboard and stretched billboard quads, prewarm and simulation speed. Positions are canvas units, y up
-// (the scene's units); one Unity world unit is `world` canvas units.
+// frames, billboard and stretched billboard quads, trails, prewarm, start delay and simulation speed. Positions are
+// canvas units, y up (the scene's units); one Unity world unit is `world` canvas units.
 import { loadTexture } from "./spine.js";
 
 const GRAVITY = 9.81;
+const TRAIL_STEPS = 12;      // points kept of a full trail; Unity keeps one a frame, the ribbon between them is the same
 
 // ---------------------------------------------------------------------------------------------- curves
 function hermite(keys, t) {
@@ -85,6 +86,104 @@ function eulerQ(e) {   // Unity euler degrees (z, then x, then y)
   return mul(mul(ax([0, 1, 0], e[1]), ax([1, 0, 0], e[0])), ax([0, 0, 1], e[2]));
 }
 
+// --------------------------------------------------------------------------------------- linear colour
+// The game blends in linear colour (Unity's Linear colour space), the page draws sRGB values. An additive glow
+// blended in sRGB comes out too strong and too white. So the particles are drawn on a linear copy of the picture: an
+// sRGB texture as the target makes WebGL decode before and encode after each blend.
+const toLinear = (v) => (v <= 0.04045 ? Math.max(0, v) / 12.92 : v < 1 ? ((v + 0.055) / 1.055) ** 2.4 : v ** 2.2);
+
+const FULL_VERT = `#version 300 es
+void main() { gl_Position = vec4(vec2((gl_VertexID << 1) & 2, gl_VertexID & 2) * 2.0 - 1.0, 0.0, 1.0); }`;
+const COPY_FRAG = `#version 300 es
+precision highp float;
+uniform sampler2D uTex;
+uniform bool uEncode;
+out vec4 outColor;
+void main() {
+  vec4 t = texelFetch(uTex, ivec2(gl_FragCoord.xy), 0);
+  vec3 c = uEncode
+    ? mix(t.rgb * 12.92, 1.055 * pow(t.rgb, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, t.rgb))
+    : mix(t.rgb / 12.92, pow((t.rgb + 0.055) / 1.055, vec3(2.4)), step(0.04045, t.rgb));
+  outColor = vec4(c, t.a);
+}`;
+
+class LinearPass {
+  constructor(gl) {
+    this.gl = gl;
+    const prog = gl.createProgram();
+    for (const [type, src] of [[gl.VERTEX_SHADER, FULL_VERT], [gl.FRAGMENT_SHADER, COPY_FRAG]]) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      gl.attachShader(prog, s);
+    }
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error("program: " + gl.getProgramInfoLog(prog));
+    this.prog = prog;
+    this.uTex = gl.getUniformLocation(prog, "uTex");
+    this.uEncode = gl.getUniformLocation(prog, "uEncode");
+    this.vao = gl.createVertexArray();
+    this.fbo = gl.createFramebuffer();
+    this.w = this.h = 0;
+  }
+
+  resize(w, h) {
+    const gl = this.gl;
+    if (w === this.w && h === this.h) return;
+    for (const t of [this.copy, this.linear]) if (t) gl.deleteTexture(t);
+    const mk = (format) => {
+      const t = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, format, w, h);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      return t;
+    };
+    this.copy = mk(gl.RGBA8);
+    this.linear = mk(gl.SRGB8_ALPHA8);
+    this.w = w;
+    this.h = h;
+  }
+
+  // one full-screen copy of `tex` into the bound target, then the Renderer's own state again
+  blit(r, tex, encode) {
+    const gl = this.gl;
+    gl.disable(gl.BLEND);
+    gl.useProgram(this.prog);
+    gl.bindVertexArray(this.vao);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.uniform1i(this.uTex, 0);
+    gl.uniform1i(this.uEncode, encode ? 1 : 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.useProgram(r.prog);
+    gl.bindVertexArray(r.vao);
+    gl.enable(gl.BLEND);
+  }
+
+  // runs draw() with a linear copy of the bound target as the target, then writes the result back
+  run(r, draw) {
+    const gl = this.gl, target = gl.getParameter(gl.FRAMEBUFFER_BINDING), [, , w, h] = gl.getParameter(gl.VIEWPORT);
+    gl.activeTexture(gl.TEXTURE0);
+    this.resize(w, h);
+    gl.bindTexture(gl.TEXTURE_2D, this.copy);
+    gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.linear, 0);
+    this.blit(r, this.copy, false);
+    draw();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+    this.blit(r, this.linear, true);
+  }
+
+  release() {
+    const gl = this.gl;
+    for (const t of [this.copy, this.linear]) if (t) gl.deleteTexture(t);
+    gl.deleteFramebuffer(this.fbo);
+    gl.deleteVertexArray(this.vao);
+    gl.deleteProgram(this.prog);
+  }
+}
+
 // small seeded random (mulberry32), so a system looks the same each time it opens
 function rng(seed) {
   let a = seed >>> 0 || 0x9e3779b9;
@@ -99,9 +198,10 @@ function rng(seed) {
 
 // ---------------------------------------------------------------------------------------------- system
 export class ParticleSystem {
-  constructor(def, world, tex, seed) {
+  constructor(def, world, tex, seed, trailTex = null) {
     this.d = def;
     this.tex = tex;
+    this.trailTex = trailTex;
     this.seed = seed;
     this.rand = rng(seed);
     this.parts = [];
@@ -121,6 +221,9 @@ export class ParticleSystem {
     this.shapeQ = eulerQ(def.shape.rot);
     this.blend = def.render.blend === "add" ? 1 : def.render.blend === "mul" ? 2 : 0;
     this.stopped = false;
+    // the start delay moves the whole timeline once, not each loop; Unity ignores it on a prewarmed system
+    this.delay = def.delay && !(def.prewarm && def.loop) ? Math.max(0, evalCurve(def.delay, 0, def.delay.m === 3 ? this.rand() : 0)) : 0;
+    this.wait = this.delay;           // what is left of it, simulation seconds
     if (def.prewarm && def.loop) {
       const step = 1 / 30;
       for (let t = 0; t < def.duration; t += step) this.simulate(step);
@@ -135,6 +238,7 @@ export class ParticleSystem {
     this.emitAcc = 0;
     this.burstDone.clear();
     this.stopped = false;
+    this.wait = this.delay;
   }
 
   // Periodic mode, for a loop video: every `frames` frames of 1/fps s the emission repeats with the same random
@@ -161,9 +265,10 @@ export class ParticleSystem {
     let n = Math.floor((total * (i + 1)) / P.N) - Math.floor((total * i) / P.N);
     const t0 = (i / P.fps) * d.speed, t1 = ((i + 1) / P.fps) * d.speed;
     for (const b of d.bursts) {
-      for (let at = b.t; at < span && d.duration > 0; at += d.duration) {
+      for (let at = Math.abs(b.t - d.duration) < 1e-6 ? 0 : b.t; at < span && d.duration > 0; at += d.duration) {
         for (let c = 0; c < Math.max(1, b.cycles); c++) {
-          const tb = at + c * b.every;
+          let tb = at + c * b.every;
+          if (tb < span) tb = (tb + this.delay) % span;
           if (tb >= t0 && tb < t1) n += Math.round(evalCurve(b.n, 0, 0.5));
         }
       }
@@ -177,6 +282,9 @@ export class ParticleSystem {
   update(dt) {
     if (this.periodic) { this.tickPeriodic(); return; }
     let left = Math.max(0, dt) * this.d.speed;
+    const held = Math.min(this.wait, left);
+    this.wait -= held;
+    left -= held;
     while (left > 1e-6) {             // fixed small steps keep the dampen and gravity stable on a slow frame
       const step = Math.min(left, 1 / 30);
       this.simulate(step);
@@ -199,8 +307,9 @@ export class ParticleSystem {
         const cycle = d.duration > 0 ? Math.floor(this.time / d.duration) : 0;
         const local = this.time - cycle * d.duration;
         for (let k = 0; k < Math.max(1, b.cycles); k++) {
-          const at = b.t + k * b.every, key = i + ":" + k + ":" + cycle;
-          if (local >= at && !this.burstDone.has(key)) {
+          const on = b.t + k * b.every, end = d.duration > 0 && Math.abs(on - d.duration) < 1e-6;
+          const at = end ? 0 : on, key = i + ":" + k + ":" + cycle;      // one at the loop's end comes as the next loop starts
+          if (local >= at && (!end || cycle > 0) && !this.burstDone.has(key)) {
             this.burstDone.set(key, true);
             if (this.rand() <= b.p) {
               const n = Math.round(evalCurve(b.n, 0, this.rand()));
@@ -243,6 +352,11 @@ export class ParticleSystem {
       }
       p.p[0] += vx * dt; p.p[1] += vy * dt; p.p[2] += vz * dt;
       p.vis = [vx, vy, vz];
+      if (p.path) {
+        const w = p.path;
+        if (p.age - w[w.length - 1][3] >= p.span / TRAIL_STEPS - 1e-9) w.push([p.p[0], p.p[1], p.p[2], p.age]);
+        while (w.length > 1 && w[1][3] <= p.age - p.span) w.shift();      // one point past the end stays: the end lies between
+      }
       if (m.rot) p.rot += evalCurve(m.rot, a, p.r[7]) * p.spin * dt;
       alive.push(p);
     }
@@ -252,12 +366,12 @@ export class ParticleSystem {
   emit(uncapped = false) {
     const d = this.d;
     if (!uncapped && this.parts.length >= d.init.max) return;
-    const R = this.rand, r = [R(), R(), R(), R(), R(), R(), R(), R(), R(), R(), R()];
+    const R = this.rand, r = [R(), R(), R(), R(), R(), R(), R(), R(), R(), R(), R(), R()];
     const [pos, dir] = this.shapePoint(R);
     const speed = evalCurve(d.init.speed, 0, r[0]);
     const life = Math.max(0.01, evalCurve(d.init.life, 0, r[1]));
     const sx = evalCurve(d.init.size, 0, r[2]);
-    const sy = d.init.size3D ? evalCurve(d.init.sizeY, 0, r[2]) : sx;
+    const sy = d.init.size3D ? evalCurve(d.init.sizeY, 0, r[11]) : sx;   // each axis has its own random
     const flip = R() < d.init.flip ? -1 : 1;
     this.parts.push({
       age: 0, life, p: pos, v: [dir[0] * speed, dir[1] * speed, dir[2] * speed], vis: [0, 0, 0],
@@ -265,6 +379,12 @@ export class ParticleSystem {
       color: evalGradient(d.init.color, R(), r[8]), grav: evalCurve(d.init.gravity, 0, r[9]), r,
       frame0: Math.floor(R() * 1e6),
     });
+    const t = d.trail;
+    if (t && (t.ratio >= 1 || R() < t.ratio)) {
+      const p = this.parts[this.parts.length - 1];
+      p.span = Math.max(1e-3, evalCurve(t.life, 0, r[4]) * life);         // seconds of the way behind the particle
+      p.path = [[p.p[0], p.p[1], p.p[2], 0]];                             // oldest first: position, age
+    }
   }
 
   // a spawn point and direction in sim units, from the shape module (box, cone, sphere; others as a cone)
@@ -313,7 +433,7 @@ export class ParticleSystem {
   }
 
   draw(r) {
-    const d = this.d, m = d.mods, rd = d.render, tint = rd.tint;
+    const d = this.d, m = d.mods, rd = d.render, gain = rd.gain || 1, tint = rd.tint.map((v, i) => (i < 3 ? toLinear(v) : v) * gain);
     if (!this.tex) return;
     const st = rd.st || [1, 1, 0, 0];
     for (const p of this.parts) {
@@ -323,7 +443,7 @@ export class ParticleSystem {
       sx *= this.K; sy *= this.K;
       let c = p.color;
       if (m.color) { const g = evalGradient(m.color, a, p.r[8]); c = [c[0] * g[0], c[1] * g[1], c[2] * g[2], c[3] * g[3]]; }
-      const light = [c[0] * tint[0], c[1] * tint[1], c[2] * tint[2], Math.min(1, c[3] * tint[3])];
+      const light = [toLinear(c[0]) * tint[0], toLinear(c[1]) * tint[1], toLinear(c[2]) * tint[2], c[3] * tint[3]];
       if (light[3] <= 0.002) continue;
       // texture sheet frame (Unity: frame 0 is the top left tile)
       let u0 = 0, v0 = 0, u1 = 1, v1 = 1;
@@ -342,34 +462,105 @@ export class ParticleSystem {
       const c0 = this.toCanvas(p.p);
       let verts;
       if (rd.mode === 1) {
-        // stretched billboard: along the screen velocity, `len` times the size long (negative: ahead of the head)
+        // stretched billboard, as Unity bakes it (test_spine_js.mjs): size Y times `len` long, size X wide, from the
+        // particle back along the screen velocity (a negative length: ahead of it); the rotation is not used
         const vv = qrot(this.q, p.vis);
         let dx = vv[0], dy = vv[1];
         const n = Math.hypot(dx, dy);
         if (n < 1e-9) { dx = 1; dy = 0; } else { dx /= n; dy /= n; }
-        const L = sx * rd.len + n * this.K * rd.vel;        // the length, from the head back along the velocity
-        const W = (d.init.size3D ? sy : sx) / 2;
+        const L = sy * rd.len + n * this.K * rd.vel;
+        const W = (L < 0 ? sx : -sx) / 2;                   // the texture's top lies left of the way to the far end
         const nx = -dy * W, ny = dx * W;
         const hx = c0[0], hy = c0[1], tx = c0[0] - dx * L, ty = c0[1] - dy * L;
-        // u runs from the tail (0) to the head (1)
-        verts = new Float32Array([tx - nx, ty - ny, tx + nx, ty + ny, hx + nx, hy + ny, hx - nx, hy - ny]);
+        // u runs from the particle (0) to the far end (1)
+        verts = new Float32Array([hx - nx, hy - ny, hx + nx, hy + ny, tx + nx, ty + ny, tx - nx, ty - ny]);
         const uv = new Float32Array([U(u0), V(v1), U(u0), V(v0), U(u1), V(v0), U(u1), V(v1)]);
         r.draw(this.tex, verts, uv, QUAD, light, null, this.blend);
         continue;
       }
       const cs = Math.cos(-p.rot), sn = Math.sin(-p.rot), hx = sx / 2, hy = sy / 2;
-      const pt = (x, y) => [c0[0] + x * cs - y * sn, c0[1] + x * sn + y * cs];
+      const pt = (x, y) => {
+        let o = [x * cs - y * sn, x * sn + y * cs, 0];
+        if (rd.align === 2) o = qrot(this.q, o);            // local alignment: the quad turns with its object
+        return [c0[0] + o[0], c0[1] + o[1]];
+      };
       const a0 = pt(-hx, -hy), a1 = pt(-hx, hy), a2 = pt(hx, hy), a3 = pt(hx, -hy);
       verts = new Float32Array([a0[0], a0[1], a1[0], a1[1], a2[0], a2[1], a3[0], a3[1]]);
       const uv = new Float32Array([U(u0), V(v1), U(u0), V(v0), U(u1), V(v0), U(u1), V(v1)]);
       r.draw(this.tex, verts, uv, QUAD, light, null, this.blend);
     }
+    if (d.trail && this.trailTex) for (const p of this.parts) if (p.path) this.drawTrail(r, p);
+  }
+
+  // The ribbon behind a particle, as Unity bakes it (test_spine_js.mjs): it covers the way of the last `span` seconds;
+  // texture u and the width curve go by the length of that way, 0 at the particle; the width is the particle's present
+  // size; one colour, from the particle's age
+  drawTrail(r, p) {
+    const d = this.d, t = d.trail, m = d.mods, a = p.age / p.life, end = p.age - p.span, pts = [this.toCanvas(p.p)];
+    for (let i = p.path.length - 1; i >= 0; i--) {
+      const q = p.path[i];
+      if (q[3] >= p.age) continue;
+      if (q[3] >= end) { pts.push(this.toCanvas(q)); continue; }
+      const n = i + 1 < p.path.length ? p.path[i + 1] : [...p.p, p.age], s = (end - q[3]) / (n[3] - q[3]);
+      pts.push(this.toCanvas([0, 1, 2].map((k) => q[k] + (n[k] - q[k]) * s)));
+      break;
+    }
+    const way = [0];
+    for (let i = 1; i < pts.length; i++) way.push(way[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+    const all = way[way.length - 1];
+    if (!(all > 1e-6 * this.K)) return;
+    let c = evalGradient(t.color, a, p.r[8]);
+    const over = evalGradient(t.over, 0, p.r[8]);
+    c = c.map((v, i) => v * over[i]);
+    if (t.inherit) {
+      const g = m.color ? evalGradient(m.color, a, p.r[8]) : [1, 1, 1, 1];
+      c = c.map((v, i) => v * p.color[i] * g[i]);
+    }
+    const gain = t.gain || 1, light = c.map((v, i) => (i < 3 ? toLinear(v) * toLinear(t.tint[i]) : v * t.tint[i]) * gain);
+    if (light[3] <= 0.002) return;
+    const size = (t.sizeW ? p.sx * (m.size ? evalCurve(m.size.x, a, p.r[10]) : 1) : 1) * this.K, st = t.st || [1, 1, 0, 0], n = pts.length;
+    const verts = new Float32Array(n * 4), uv = new Float32Array(n * 4), idx = new Uint16Array((n - 1) * 6);
+    for (let i = 0; i < n; i++) {
+      const f = pts[Math.max(0, i - 1)], b = pts[Math.min(n - 1, i + 1)], u = way[i] / all;
+      const dx = f[0] - b[0], dy = f[1] - b[1], w = (size * evalCurve(t.width, u, p.r[4])) / 2 / (Math.hypot(dx, dy) || 1);
+      // the image's top lies on the right of the way
+      verts.set([pts[i][0] + dy * w, pts[i][1] - dx * w, pts[i][0] - dy * w, pts[i][1] + dx * w], i * 4);
+      uv.set([u * st[0] + st[2], -st[3], u * st[0] + st[2], st[1] - st[3]], i * 4);
+      if (i) idx.set([2 * i - 2, 2 * i - 1, 2 * i, 2 * i, 2 * i - 1, 2 * i + 1], (i - 1) * 6);
+    }
+    r.draw(this.trailTex, verts, uv, idx, light, null, t.blend === "add" ? 1 : t.blend === "mul" ? 2 : 0);
   }
 }
 
 const QUAD = new Uint16Array([0, 1, 2, 2, 3, 0]);
 
 // every system of one particles.json, grouped "back" (behind the Spine) and the rest (in front)
+// Collects the pieces of many particles and draws them with few calls (Renderer.drawLit), in the same order. A call
+// for each spark costs 15 ms a frame with 5000 of them.
+export class Batch {
+  constructor(r) { this.r = r; this.data = new Float32Array(1 << 15); this.idx = new Uint16Array(1 << 13); this.n = this.ni = 0; }
+  draw(tex, verts, uv, idx, light, dark, blend) {
+    const n = verts.length >> 1;
+    if (this.n && (tex !== this.tex || blend !== this.blend || this.n + n > 65535)) this.flush();
+    this.tex = tex;
+    this.blend = blend;
+    if ((this.n + n) * 8 > this.data.length) { const d = this.data; this.data = new Float32Array(Math.max(d.length * 2, (this.n + n) * 8)); this.data.set(d); }
+    if (this.ni + idx.length > this.idx.length) { const d = this.idx; this.idx = new Uint16Array(Math.max(d.length * 2, this.ni + idx.length)); this.idx.set(d); }
+    const d = this.data;
+    for (let i = 0, o = this.n * 8; i < n; i++, o += 8) {
+      d[o] = verts[i * 2]; d[o + 1] = verts[i * 2 + 1]; d[o + 2] = uv[i * 2]; d[o + 3] = uv[i * 2 + 1];
+      d[o + 4] = light[0]; d[o + 5] = light[1]; d[o + 6] = light[2]; d[o + 7] = light[3];
+    }
+    for (let i = 0; i < idx.length; i++) this.idx[this.ni + i] = this.n + idx[i];
+    this.n += n;
+    this.ni += idx.length;
+  }
+  flush() {
+    if (this.ni) this.r.drawLit(this.tex, this.data.subarray(0, this.n * 8), this.idx.subarray(0, this.ni), this.blend);
+    this.n = this.ni = 0;
+  }
+}
+
 export class ParticleScene {
   static async load(gl, url, base) {
     const rep = await fetch(url).then((r) => r.json());
@@ -379,8 +570,9 @@ export class ParticleScene {
     let seed = 1;
     for (const def of rep.systems) {
       const f = def.render.tex;
-      if (!tex.has(f)) tex.set(f, (await loadTexture(gl, base + encodeURIComponent(f))).tex);
-      s.systems.push(new ParticleSystem(def, rep.world, tex.get(f), seed++ * 7919));
+      const tf = def.trail && def.trail.tex;
+      for (const x of [f, tf]) if (x && !tex.has(x)) tex.set(x, (await loadTexture(gl, base + encodeURIComponent(x), true)).tex);
+      s.systems.push(new ParticleSystem(def, rep.world, tex.get(f), seed++ * 7919, tf ? tex.get(tf) : null));
     }
     s.textures = [...tex.values()];
     return s;
@@ -391,8 +583,16 @@ export class ParticleScene {
   warmupSeconds() { return Math.max(0, ...this.systems.map((p) => p.maxLife())); }
   reset() { for (const p of this.systems) p.reset(); }
   draw(r, group) {
-    for (const p of this.systems) if ((p.d.group === "back") === (group === "back")) p.draw(r);
+    const list = this.systems.filter((p) => (p.d.group === "back") === (group === "back") && p.parts.length);
+    if (!list.length) return;
+    this.linear = this.linear || new LinearPass(r.gl);
+    if (!this.batch || this.batch.r !== r) this.batch = new Batch(r);
+    this.linear.run(r, () => { for (const p of list) p.draw(this.batch); this.batch.flush(); });
   }
   count() { return this.systems.reduce((n, p) => n + p.parts.length, 0); }
-  release(gl) { for (const t of this.textures) gl.deleteTexture(t); this.textures = []; }
+  release(gl) {
+    for (const t of this.textures) gl.deleteTexture(t);
+    this.textures = [];
+    if (this.linear) { this.linear.release(); this.linear = null; }
+  }
 }

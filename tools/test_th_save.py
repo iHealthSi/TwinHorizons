@@ -7,7 +7,7 @@ The adb program is replaced by FakeAdb, which answers the commands that th_save.
 FakeAdb notes, at each change of the phone's data, whether the store already held the save and
 every save copy that the phone had at that moment.
 """
-import contextlib, io, json, re, subprocess, sys, tempfile, traceback
+import contextlib, io, json, re, shlex, subprocess, sys, tempfile, traceback
 from pathlib import Path
 from unittest import mock
 
@@ -85,12 +85,15 @@ class FakeAdb:
                 return 0, self.copies[path.rsplit('/', 1)[1]], ''
             return 1, b'', 'cat: %s: No such file' % path
         if a[0] == 'shell' and a[1].startswith('run-as '):
-            m = re.fullmatch(r'run-as (\S+) sh -c "(.*)"; echo __rc=\$\?', a[1], re.S)
+            m = re.fullmatch(r'run-as (\S+) sh -c (.*); echo __rc=\$\?', a[1], re.S)
             assert m, a
+            package, quoted = m.groups()
+            command = shlex.split(quoted)
+            assert len(command) == 1 and quoted == shlex.quote(command[0]), a   # one shlex-quoted word
             if not self.debuggable:
-                return 1, 'run-as: package not debuggable: ' + m.group(1) + '\n', ''
-            self.app_commands.append(m.group(2))
-            return 0, self.app(m.group(2)), ''
+                return 1, 'run-as: package not debuggable: ' + package + '\n', ''
+            self.app_commands.append(command[0])
+            return 0, self.app(command[0]), ''
         raise AssertionError('unexpected adb call: %r' % (a,))
 
     def app(self, cmd):
@@ -295,6 +298,39 @@ def test_push_byte_mismatch_deletes_nothing():
         assert 'remove-daily' not in adb.events and adb.copies == {DAY1: D1, BEFORE: B1}, adb.events
         assert any(r['sha256'] == st.sha(S1) for r in st.saves(store)), 'the replaced save is on the PC'
     return 'a byte mismatch after the copy exits with a message and removes no copy'
+
+
+def test_push_removes_the_temp_file_and_quotes_the_command():
+    with tempfile.TemporaryDirectory() as tmp:
+        store = Path(tmp) / 'saves'
+        src = Path(tmp) / 'in.json'
+        src.write_bytes(S2)
+        for flag in ('push_fails', 'corrupt_after_copy', None):
+            adb = FakeAdb(S1)
+            if flag:
+                setattr(adb, flag, True)
+            run(adb, store, 'push', str(src))
+            assert ['shell', 'rm', '-f', st.TEMP] in adb.calls and adb.temp is None, flag
+        # an interrupted adb call: the temp file is removed anyway
+        adb = FakeAdb(S1)
+        real = adb.answer
+        def boom(a):
+            if a[0] == 'shell' and a[1].startswith('run-as ') and 'cp ' in a[1]:
+                raise KeyboardInterrupt
+            return real(a)
+        adb.answer = boom
+        try:
+            run(adb, store, 'push', str(src))
+        except KeyboardInterrupt:
+            pass
+        assert ['shell', 'rm', '-f', st.TEMP] in adb.calls
+        # the shell command is one single-quoted word: no expansion on the phone
+        phone = st.Phone('adb', st.PACKAGE)
+        seen = []
+        phone.run = lambda *a, **k: (seen.append(a), (0, '__rc=0\n', ''))[1]
+        phone.app('echo $HOME `id` "x"')
+        assert seen[0][1] == "run-as %s sh -c 'echo $HOME `id` \"x\"'; echo __rc=$?" % st.PACKAGE, seen
+    return 'push removes its temp file on failure and on interrupt; app() passes one shlex-quoted word'
 
 
 def test_before_and_broken_copies_survive():

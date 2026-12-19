@@ -193,6 +193,14 @@ def source_name(spec):
     return spec if isinstance(spec, str) else spec[1] + "::" + spec[2]
 
 
+def atomic_write(path, data):
+    """Writes bytes to <path>.tmp, then renames: a reader never sees a half written file."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "wb") as f:
+        f.write(data)
+    os.replace(path + ".tmp", path)
+
+
 def load_env(data):
     import UnityPy
     try:
@@ -202,6 +210,29 @@ def load_env(data):
     except Exception:
         pass
     return UnityPy.load(swap(data))
+
+
+ENV_CACHE = collections.OrderedDict()      # (path, mtime_ns) -> loaded bundle; the last 4 bundles stay decompressed
+ENV_CACHE_MAX = 4
+ENV_LOCK = threading.Lock()
+
+
+def load_env_file(path):
+    """load_env of a bundle file, from a small LRU keyed by path and modification time."""
+    key = (path, os.stat(path).st_mtime_ns)
+    with ENV_LOCK:
+        env = ENV_CACHE.get(key)
+        if env is not None:
+            ENV_CACHE.move_to_end(key)
+            return env
+    with open(path, "rb") as fh:
+        env = load_env(fh.read())
+    with ENV_LOCK:
+        ENV_CACHE[key] = env
+        ENV_CACHE.move_to_end(key)
+        while len(ENV_CACHE) > ENV_CACHE_MAX:
+            ENV_CACHE.popitem(last=False)
+    return env
 
 
 def text_assets(data, prefix):
@@ -238,8 +269,16 @@ def lang_object(env):
 
 def lang_parse(d):
     """-> (head bytes up to the key array, keys, values)"""
-    def rstr(pos):
+    def length(pos):
+        if pos + 4 > len(d):
+            raise ValueError("lang.u: damaged file (length field at %d is cut off)" % pos)
         n = struct.unpack_from("<i", d, pos)[0]
+        if not 0 <= n <= len(d) - pos - 4:
+            raise ValueError("lang.u: damaged file (length %d at %d does not fit)" % (n, pos))
+        return n
+
+    def rstr(pos):
+        n = length(pos)
         pos += 4
         s = d[pos:pos + n]
         return s, pos + (n + 3) // 4 * 4
@@ -248,8 +287,10 @@ def lang_parse(d):
     head = d[:pos]
     arrays = []
     while pos + 4 <= len(d) and len(arrays) < 2:
-        n = struct.unpack_from("<i", d, pos)[0]
+        n = length(pos)
         pos += 4
+        if n > (len(d) - pos) // 4:                      # every string takes at least its 4 length bytes
+            raise ValueError("lang.u: damaged file (%d strings at %d do not fit)" % (n, pos))
         arr = []
         for _ in range(n):
             s, pos = rstr(pos)
@@ -544,6 +585,24 @@ def contact_sp(contacts, nid):
     return contacts[nid][0] if nid in contacts and contacts[nid][0] else str(nid)
 
 
+def zh_icon_map(head_zh):
+    """{Chinese name: [icons of that person]} from HeadIconName.txt."""
+    out = {}
+    for i, n in head_zh.items():
+        if n:
+            out.setdefault(n, []).append(i)
+    return out
+
+
+def contact_head_map(contacts):
+    """{head icon (lower case): (position, name)} of the first phone contact with that face and a name."""
+    out = {}
+    for pos, (name, head) in enumerate(contacts.values()):
+        if head and name:
+            out.setdefault(head.lower(), (pos, name))
+    return out
+
+
 def icon_speaker(icon, contacts, names):
     """The speaker of a stage message, from its avatar -> (speaker value, Chinese name when no text key names it).
     names: {"head_zh": icon -> Chinese name (HeadIconName.txt), "zh_ui": Chinese name -> ui.* text key,
@@ -559,10 +618,16 @@ def icon_speaker(icon, contacts, names):
     zh = head_zh.get(low)
     if zh == "主角":                                    # HeadIconName.txt: "the protagonist", the player's manager
         return "playername", None
-    same = [i for i, n in head_zh.items() if zh and n == zh] or [low]   # another icon of the same person
-    for name, head in contacts.values():
-        if head and head.lower() in same and name:
-            return name, None
+    zh_icons = names.get("zh_icons")
+    if zh_icons is None:                                # a names dict from outside speaker_names: build the map now
+        zh_icons = zh_icon_map(head_zh)
+    same = zh_icons.get(zh) or [low]                    # another icon of the same person
+    heads = names.get("contact_heads")
+    if heads is None:
+        heads = contact_head_map(contacts)
+    found = min((heads[i] for i in same if i in heads), default=None)    # the first contact in table order
+    if found:
+        return found[1], None
     m = re.search(r"icon_n_(npc\d+)\.png$", low)
     if m and m.group(1) in names["npc"]:
         return names["npc"][m.group(1)], None
@@ -586,11 +651,12 @@ def talk_family(key):
 
 def speaker_names(tables, chinese, has_text):
     """The tables icon_speaker reads (see there)."""
-    names = {"head_zh": {}, "zh_ui": {}, "boss": {}, "npc": {}, "unknown": None}
+    names = {"head_zh": {}, "zh_ui": {}, "boss": {}, "npc": {}, "unknown": None, "zh_icons": {}, "contact_heads": None}
     hix, hrows = rows_of(tables.get("language/ignore/headiconname.txt", ""))
     if "icon" in hix and "name" in hix:
         for r in hrows:
             names["head_zh"][r[hix["icon"]].strip().lower()] = r[hix["name"]].strip()
+    names["zh_icons"] = zh_icon_map(names["head_zh"])
     for k in sorted((k for k in chinese if k.startswith("ui.")), key=lambda k: (k.count("."), len(k), k)):
         names["zh_ui"].setdefault(chinese[k].strip(), k)
     for path, text in sorted(tables.items()):            # boss tables: BossIcon_small + Name (a text key)
@@ -638,6 +704,7 @@ def stage_talk(tables, env, has_text, contacts, chinese=None, log=print, calls=N
       parameter order; no Lua file of the client reads these tables].
     phone texts: {text key: (text, "placeholder" or "copied")}, the texts the phone build gives keys with no text."""
     names = speaker_names(tables, chinese or {}, has_text)
+    names["contact_heads"] = contact_head_map(contacts)
     calls = calls or {}
     story_calls, girl_calls = calls.get("storyCalls"), calls.get("girlCalls")
     phone_texts = {}
@@ -1321,6 +1388,10 @@ class Store:
         self.path = os.path.join(WORK, "edits.json")
         self.lock = threading.Lock()
         self.edits = {}
+        self.rev = 0                      # bumped at every edit; the memo of nav_payload is valid for one rev
+        self._info = {}                   # key -> info(key); a key leaves it when an edit touches that key
+        self._nav = None                  # (rev, nav payload)
+        self._cache_lock = threading.Lock()
         if os.path.exists(self.path):
             with open(self.path, encoding="utf-8") as f:
                 self.edits = json.load(f).get("edits", {})
@@ -1334,15 +1405,46 @@ class Store:
             self._write()
 
     def _write(self):
-        os.makedirs(WORK, exist_ok=True)
-        with open(self.path + ".tmp", "w", encoding="utf-8") as f:
-            json.dump({"note": "story editor edits: key -> text / tag", "edits": self.edits}, f, ensure_ascii=False, indent=1)
-        os.replace(self.path + ".tmp", self.path)
+        atomic_write(self.path, json.dumps({"note": "story editor edits: key -> text / tag", "edits": self.edits},
+                                           ensure_ascii=False, indent=1).encode("utf-8"))
+
+    def _touch(self, key=None):
+        """An edit changed a key (None: all): forget its cached info and the memo of the navigation."""
+        with self._cache_lock:
+            if key is None:
+                self._info.clear()
+            else:
+                self._info.pop(key, None)
+            self.rev += 1
+            self._nav = None
+
+    def nav(self, build):
+        """The navigation payload of this rev: built by build(self) once, until the next edit."""
+        with self._cache_lock:
+            hit, ver = self._nav, self.rev
+        if hit and hit[0] == ver:
+            return hit[1]
+        out = build(self)
+        with self._cache_lock:
+            if self.rev == ver:
+                self._nav = (ver, out)
+        return out
 
     def base(self, key):
         return self.data["texts"].get(key) or [None]
 
     def info(self, key):
+        with self._cache_lock:
+            hit, ver = self._info.get(key), self.rev
+        if hit is not None:
+            return hit
+        out = self._compute_info(key)
+        with self._cache_lock:
+            if self.rev == ver:
+                self._info[key] = out
+        return out
+
+    def _compute_info(self, key):
         """The line as the page shows it. The tag follows from the text alone:
         missing (no text) > original (equals an official English text, also after an edit) > human (saved edit)
         > untranslated (Chinese) > untagged (no official table given) > machine (any other table text)."""
@@ -1424,12 +1526,14 @@ class Store:
             else:
                 self.edits.pop(key, None)
             self._write()
+            self._touch(key)
         return self.info(key)
 
     def revert(self, key):
         with self.lock:
             self.edits.pop(key, None)
             self._write()
+            self._touch(key)
         return self.info(key)
 
     def counts(self, keys):
@@ -1456,6 +1560,10 @@ def speaker_name(store, sp, chinese=False):
 
 
 def nav_payload(store):
+    return dict(store.nav(_nav_payload))      # a copy: the caller adds keys
+
+
+def _nav_payload(store):
     d = store.data
 
     def title(key, fallback=""):
@@ -1564,15 +1672,25 @@ def search(store, q, limit=200):
 
 
 # ------------------------------------------------------------------ export
+EXPORT_LOCK = threading.Lock()
+
+
 def export(store, log=print):
     """Writes work/export/lang.u (the text table + the edited text) and story-edits.json."""
+    with EXPORT_LOCK:
+        return _export(store, log)
+
+
+def _export(store, log):
     src = sources_for(store.data["set"])["lang"]
+    with store.lock:                                  # one consistent set of edits for the whole export
+        edits = {k: dict(e) for k, e in store.edits.items()}
     env = load_env(read_source(src))
     obj = lang_object(env)
     head, keys, values = lang_parse(obj.get_raw_data())
     pos = {k: i for i, k in enumerate(keys)}
     changed = added = 0
-    for k, e in sorted(store.edits.items()):
+    for k, e in sorted(edits.items()):
         if "text" not in e or k.startswith(CLASSIC):      # classic client lines stay in edits.json
             continue
         if k in pos:
@@ -1589,14 +1707,12 @@ def export(store, log=print):
     if k2 != keys or v2 != values:
         sys.exit("lang.u: the saved bundle does not read back")
     d = os.path.join(WORK, "export")
-    os.makedirs(d, exist_ok=True)
-    with open(os.path.join(d, "lang.u"), "wb") as f:
-        f.write(out)
-    rows = [{"key": k, **store.info(k)} for k in sorted(store.edits) if not k.startswith(CLASSIC)]
-    with open(os.path.join(d, "story-edits.json"), "w", encoding="utf-8") as f:
-        json.dump({"exported": datetime.datetime.now().isoformat(timespec="seconds"), "data": os.path.basename(CFG["data"] or ""),
-                   "base": source_name(src), "edits": [{"key": r["key"], "text": r["text"], "tag": r["tag"], "was": r["base"]}
-                                               for r in rows]}, f, ensure_ascii=False, indent=1)
+    atomic_write(os.path.join(d, "lang.u"), out)
+    rows = [{"key": k, **store.info(k)} for k in sorted(edits) if not k.startswith(CLASSIC)]
+    atomic_write(os.path.join(d, "story-edits.json"), json.dumps(
+        {"exported": datetime.datetime.now().isoformat(timespec="seconds"), "data": os.path.basename(CFG["data"] or ""),
+         "base": source_name(src), "edits": [{"key": r["key"], "text": r["text"], "tag": r["tag"], "was": r["base"]}
+                                             for r in rows]}, ensure_ascii=False, indent=1).encode("utf-8"))
     res = {"dir": d, "lang": os.path.join(d, "lang.u"), "bytes": len(out), "entries": len(keys),
            "changed": changed, "added": added}
     log("export: %(changed)d changed, %(added)d added, %(entries)d entries -> %(lang)s" % res)
@@ -1605,6 +1721,7 @@ def export(store, log=print):
 
 # ------------------------------------------------------------------ images (backgrounds, CG, pictures)
 IMG_LOCK = threading.Lock()
+INDEX_LOCK = threading.Lock()
 PER_FILE_DIR = {"card/all": "cardbig", "live2dbg": "l2dbg"}          # one bundle per image: <dir>/<name>_png.u
 GROUP_DIR = {"boss": ["boss"], "npc": ["npc"], "type": ["t_ui.u"], "otherbig": ["o_big"], "commonbig": ["c_big"],
              "item": ["item"], "card": ["card"], "phone": ["phone.u"], "riki": ["riki.u"],
@@ -1622,6 +1739,11 @@ def group_index(top):
         elif os.path.exists(q):
             files.append(q)
     stamp = [len(files), max([int(os.path.getmtime(f)) for f in files] + [0])]
+    with INDEX_LOCK:
+        return _group_index(top, files, stamp)
+
+
+def _group_index(top, files, stamp):
     hit = GROUP_INDEX.get(top)
     if hit and hit["stamp"] == stamp:
         return hit["index"]
@@ -1638,7 +1760,8 @@ def group_index(top):
     index = {}
     for f in files:
         try:
-            env = load_env(open(f, "rb").read())
+            with open(f, "rb") as fh:                  # indexed once: the bundle need not stay cached
+                env = load_env(fh.read())
         except Exception:
             continue
         for c, o in env.container.items():
@@ -1655,9 +1778,7 @@ def group_index(top):
                 index[key] = [f, c]
     hit = {"stamp": stamp, "index": index}
     GROUP_INDEX[top] = hit
-    os.makedirs(os.path.dirname(cache), exist_ok=True)
-    with open(cache, "w", encoding="utf-8") as f:
-        json.dump(hit, f)
+    atomic_write(cache, json.dumps(hit).encode("utf-8"))
     return index
 
 
@@ -1681,7 +1802,7 @@ def find_texture(key):
     if top in GROUP_DIR:
         hit = group_index(top).get(key)
         if hit:
-            env = load_env(open(hit[0], "rb").read())
+            env = load_env_file(hit[0])
             if len(hit) > 2:                                          # a sprite of an atlas
                 o = next((obj for obj in env.objects if obj.path_id == hit[2]), None)
             else:
@@ -1689,6 +1810,17 @@ def find_texture(key):
             if o is not None:
                 return o.read()
     return None
+
+
+def picture_bundle(path):
+    """The shared bundle a picture comes from, "" when it has none: a bulk unpack goes bundle by bundle, so each
+    bundle is decompressed once (the bundle cache keeps only the last few)."""
+    key = path.lower()
+    if not re.search(r"\.(png|jpg)$", key):
+        key += ".png"
+    top = key.split("/")[0]
+    hit = group_index(top).get(key) if top in GROUP_DIR else None
+    return hit[0] if hit else ""
 
 
 def classic_file(rel):
@@ -1829,7 +1961,9 @@ class AudioLibrary:
 
     def __init__(self):
         self.ready = False
-        self.table, self.event_bank, self.bank_name, self.banks, self.bad = {}, {}, {}, {}, {}
+        self.table, self.event_bank, self.bank_name, self.bad = {}, {}, {}, {}
+        self.banks = collections.OrderedDict()      # bank name -> parsed bank or None; the last BANKS_KEPT stay in memory
+        self.bank_lock = threading.Lock()
         self.index = None
         self.load_lock = threading.Lock()
 
@@ -1858,15 +1992,25 @@ class AudioLibrary:
     def name(self, key):
         return self.table.get(key) if self.ready else None
 
+    BANKS_KEPT = 8
+
     def bank(self, name):
-        if name not in self.banks:
-            raw = self.index.bank(name) if self.index else None
-            if raw is None:
-                self.banks[name] = None
-            else:
-                secs = game_audio.bank_sections(raw)
-                self.banks[name] = (game_audio.hirc_objects(secs.get("HIRC", b"")), game_audio.bank_media(secs))
-        return self.banks[name]
+        with self.bank_lock:
+            if name in self.banks:
+                self.banks.move_to_end(name)
+                return self.banks[name]
+        raw = self.index.bank(name) if self.index else None
+        if raw is None:
+            out = None
+        else:
+            secs = game_audio.bank_sections(raw)
+            out = (game_audio.hirc_objects(secs.get("HIRC", b"")), game_audio.bank_media(secs))
+        with self.bank_lock:
+            self.banks[name] = out
+            self.banks.move_to_end(name)
+            while len(self.banks) > self.BANKS_KEPT:
+                self.banks.popitem(last=False)
+        return out
 
     def source(self, key, music):
         """-> bytes of the .wem to play. Music: the largest file the event plays (the long loop, not an intro or a
@@ -1996,6 +2140,8 @@ class Unpack:
                 cls.run_viewer(st, log)
             else:
                 items = scene_assets(store)[kind]
+                if kind == "pictures":
+                    items = sorted(items, key=lambda p: (picture_bundle(p), p))
                 st["total"] = len(items)
                 for it in items:
                     if cls.stop:
@@ -2111,8 +2257,16 @@ def l2d_outfits(girl):
     return have
 
 
+BAD_LOCK = threading.Lock()
+
+
 def l2d_bad(add=None):
     """Models the runtime could not take (reported by the page), kept per repair version."""
+    with BAD_LOCK:
+        return _l2d_bad(add)
+
+
+def _l2d_bad(add):
     f = os.path.join(WORK, "cache", "l2d-bad.json")
     bad = {}
     if os.path.exists(f):
@@ -2125,9 +2279,7 @@ def l2d_bad(add=None):
         bad = {"repair": l2d_bundle.VERSION, "keys": []}
     if add and add not in bad["keys"]:
         bad["keys"].append(add)
-        os.makedirs(os.path.dirname(f), exist_ok=True)
-        with open(f, "w", encoding="utf-8") as fh:
-            json.dump(bad, fh)
+        atomic_write(f, json.dumps(bad).encode("utf-8"))
     return set(bad["keys"])
 
 
@@ -2136,9 +2288,7 @@ def l2d_model(girl, clothes, avoid=()):
     absent or the runtime failed on it, the nearest other outfit stands in. Outfit 0 never stands in: it is the bare
     base body. -> info or None"""
     have = l2d_outfits(girl)
-    bad = l2d_bad()
-    for o in avoid:
-        bad = l2d_bad("%d_%d" % (girl, o))
+    bad = l2d_bad() | {"%d_%d" % (girl, o) for o in avoid}     # avoid only filters this request: POST /api/l2d/bad keeps a model
     order = [clothes] + sorted((o for o in have if o != clothes and o != 0), key=lambda o: (abs(o - clothes), o))
     for use in order:
         if "%d_%d" % (girl, use) in bad:
@@ -2315,7 +2465,16 @@ def fresh_store(handler):
                 Handler.store = Store(load_data(setname, log=lambda *a: None))
                 print("game data loaded again", flush=True)
             elif st.data.get("classicStamps") != classic_stamps():
-                attach_classic(st.data)                   # a classic client file changed: read only its files again
+                # a classic client file changed: read only its files again, into a copy, so that requests that read
+                # the old store never see a dict change size
+                data = dict(st.data)
+                for name in ("scenes", "texts", "source", "nav"):
+                    data[name] = dict(st.data.get(name, {}))
+                attach_classic(data)
+                new = Store(data)
+                with st.lock:
+                    new.edits = {k: dict(e) for k, e in st.edits.items()}
+                    Handler.store = new
                 print("classic client text loaded again", flush=True)
             Handler.warning = None
         except (Exception, SystemExit) as ex:   # a bundle may be half written during a build: keep the old data
@@ -2362,6 +2521,10 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if origin and origin.split("://", 1)[-1] not in allowed:
             self.send(403, {"error": "bad Origin"})
+            return False
+        site = self.headers.get("Sec-Fetch-Site")       # a browser sets it: a request from another site is refused
+        if site is not None and site not in ("same-origin", "none"):
+            self.send(403, {"error": "bad Sec-Fetch-Site"})
             return False
         return True
 
@@ -2456,14 +2619,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.guarded():
             return
+        if self.headers.get("X-TH-Story") != "1":        # a plain cross-site form cannot set this header
+            return self.send(403, {"error": "missing X-TH-Story header"})
         u = urllib.parse.urlparse(self.path)
         try:
             n = int(self.headers.get("Content-Length") or 0)
             if n < 0 or n > 20_000_000:
                 return self.send(413 if n > 0 else 400, {"error": "bad body size"})
             body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
-            if self.headers.get("Origin") and urllib.parse.urlparse(self.headers["Origin"]).hostname not in ("127.0.0.1", "localhost"):
-                return self.send(403, {"error": "foreign origin"})
             if u.path == "/api/save":
                 key = body.get("key")
                 if not isinstance(key, str) or not key:
@@ -2472,6 +2635,12 @@ class Handler(BaseHTTPRequestHandler):
                 if text is not None and not isinstance(text, str):
                     return self.send(400, {"error": "text must be a string"})
                 return self.send(200, self.store.save(key, text))      # the tag follows from the text
+            if u.path == "/api/l2d/bad":                  # the page saw that the runtime cannot draw this outfit
+                girl, outfit = body.get("girl"), body.get("outfit")
+                if type(girl) is not int or type(outfit) is not int or girl < 0 or outfit < 0:
+                    return self.send(400, {"error": "girl and outfit must be numbers"})
+                l2d_bad("%d_%d" % (girl, outfit))
+                return self.send(200, {"ok": True})
             if u.path == "/api/revert":
                 return self.send(200, self.store.revert(body.get("key", "")))
             if u.path == "/api/export":

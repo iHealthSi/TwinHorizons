@@ -76,6 +76,12 @@ class Hirc(unittest.TestCase):
         h = u32(2) + obj(2, 7, b"abcd") + bytes([2]) + u32(50) + u32(8) + b"short"
         self.assertEqual(ga.hirc_objects(h), {7: (2, b"abcd")})
 
+    def test_size_below_four_stops(self):
+        """A size under 4 would give a negative body length and move pos back into the header."""
+        for size in (0, 3):
+            h = u32(3) + obj(2, 7, b"abcd") + bytes([2]) + u32(size) + u32(8) + obj(2, 9, b"zzzz")
+            self.assertEqual(ga.hirc_objects(h), {7: (2, b"abcd")})
+
 
 class Media(unittest.TestCase):
     def test_didx_data(self):
@@ -85,6 +91,12 @@ class Media(unittest.TestCase):
 
     def test_none(self):
         self.assertEqual(ga.bank_media({"HIRC": b""}), {})
+
+    def test_record_past_data_skipped(self):
+        data = b"AAAABBBBBB"
+        didx = u32(11) + u32(0) + u32(4) + u32(22) + u32(8) + u32(6) + u32(33) + u32(20) + u32(1) \
+            + u32(44) + u32(4) + u32(6)
+        self.assertEqual(ga.bank_media({"DIDX": didx, "DATA": data}), {11: b"AAAA", 44: b"BBBBBB"})
 
 
 def music_bank():
@@ -187,6 +199,22 @@ class AudioTable(unittest.TestCase):
         self.assertEqual(ga.read_string(unity_string("audio"), 0), ("audio", 12))
         self.assertEqual(ga.read_string(unity_string(""), 0), ("", 4))
         self.assertEqual(ga.read_string(b"xxxx" + unity_string("abcd"), 4), ("abcd", 12))
+
+    def test_read_string_bad_length(self):
+        for raw, p in ((struct.pack("<i", -1) + b"abcd", 0), (struct.pack("<i", 5) + b"abcd", 0),
+                       (struct.pack("<i", 0x7fffffff), 0), (b"abc", 0), (b"abcd", 8), (b"abcd", -4)):
+            with self.assertRaises(ValueError):
+                ga.read_string(raw, p)
+
+    def test_table_bad_counts(self):
+        head = b"\0" * 28 + unity_string("audio")
+        for tail in (struct.pack("<i", -1), struct.pack("<i", 0x7fffffff), b"", b"\1\0",
+                     struct.pack("<i", 1) + unity_string("1") + struct.pack("<i", 1000) + unity_string("A"),
+                     struct.pack("<i", 1) + struct.pack("<i", 50) + b"ab"):
+            with self.assertRaises(ValueError):
+                ga.audio_table(head + tail)
+        with self.assertRaises(ValueError):
+            ga.audio_table(b"\0" * 20)
 
     def test_table(self):
         raw = b"\0" * 28 + unity_string("audio") + struct.pack("<i", 2) + unity_string("1") + unity_string("1063") \

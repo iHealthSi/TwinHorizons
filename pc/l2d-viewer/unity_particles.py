@@ -4,7 +4,8 @@
 The Sky title (UI_Login, PnlBGEffect/eftParent4) drifts cherry petals, light rays and haze over and behind its girl.
 This module reads those ParticleSystem objects from the prefab bundle: the transform of each system relative to a named
 root (canvas units, y up), the modules the player runs (initial, shape, emission, velocity, limit velocity, size, rotation
-and colour over lifetime, texture sheet), the renderer (billboard or stretched) and its material (texture, tint, blend).
+and colour over lifetime, texture sheet, trails), the renderer (billboard or stretched) and its material (texture, tint,
+blend).
 Curves keep their Hermite keys; gradients their colour and alpha keys. Units: the UI camera shows 10 world units over
 the 720-unit canvas height (orthographic size 5, camera.u), so one world unit is 72 canvas units (WORLD).
 
@@ -16,7 +17,7 @@ import os
 import sys
 
 WORLD = 72.0          # canvas units per world unit (720 / (2 * orthographic size 5))
-VERSION = 1
+VERSION = 3
 
 
 def curve(mm):
@@ -146,18 +147,22 @@ class _Bundles:
 
 
 def _material(b, pptr, out_dir, textures):
-    """{"tex": file, "tint": rgba, "blend": "add"|"alpha"|"mul", "st": [sx, sy, ox, oy]} of a material PPtr."""
+    """{"tex": file, "tint": rgba, "gain": factor of the tint in the shader, "blend": "add"|"alpha"|"mul",
+    "st": [sx, sy, ox, oy]} of a material PPtr."""
     got = b.get(pptr)
     if not got:
         return None
     mo, objs, ext = got
     m = mo.read_typetree()
-    shader = ""
+    shader, known = "", None            # known: the property names the shader has (None: shader not readable)
     sh = b.get(m["m_Shader"], objs, ext)
     if sh:
         try:
             st = sh[0].read_typetree()
-            shader = (st.get("m_ParsedForm") or {}).get("m_Name") or st.get("m_Name", "")
+            form = st.get("m_ParsedForm") or {}
+            shader = form.get("m_Name") or st.get("m_Name", "")
+            if form.get("m_PropInfo"):
+                known = {p["m_Name"] for p in form["m_PropInfo"]["m_Props"]}
         except Exception:
             shader = ""
     props = m["m_SavedProperties"]
@@ -178,17 +183,31 @@ def _material(b, pptr, out_dir, textures):
             st = [env["m_Scale"]["x"], env["m_Scale"]["y"], env["m_Offset"]["x"], env["m_Offset"]["y"]]
     tint = None
     for name, c in pairs("m_Colors"):
-        if name in ("_TintColor", "_Color"):
+        if name in ("_TintColor", "_Color") and (known is None or name in known):   # a material keeps old properties
             tint = [round(c[k], 4) for k in "rgba"]
             if name == "_TintColor":
                 break
-    low = shader.lower()
+    low, gain = shader.lower(), 1
     blend = "add" if "add" in low else "mul" if "multiply" in low else "alpha"
     # the legacy "Particles/Additive" and "Alpha Blended" shaders double the tint (2 * _TintColor); the Kingsoft
-    # copies are taken to do the same [INFER]: with it the rays match a phone screenshot best
+    # copies do the same (their GLES3 code: _TintColor + _TintColor)
     if tint and "particles/" in low and blend in ("add", "alpha") and "premultiply" not in low:
-        tint = [min(4.0, 2 * x) for x in tint[:3]] + [min(1.0, 2 * tint[3])]
-    return {"tex": tex_file, "tint": tint or [1, 1, 1, 1], "blend": blend, "st": st, "shader": shader}
+        gain = 2                             # not in tint: the player makes the tint linear first, as the game does
+    return {"tex": tex_file, "tint": tint or [1, 1, 1, 1], "gain": gain, "blend": blend, "st": st, "shader": shader}
+
+
+def _trail(b, T, materials, out_dir, textures):
+    """The trail module with its material (the renderer's second one), or None. The player draws one ribbon behind each
+    particle with the texture stretched along it, in one colour; the game's prefabs use no other kind (ribbons between
+    particles, tiled textures and a gradient along the trail are left out)."""
+    if not T.get("enabled") or T.get("mode", 0) != 0 or T.get("textureMode", 0) != 0 or len(materials) < 2:
+        return None
+    mat = _material(b, materials[1], out_dir, textures)
+    if not mat or not mat["tex"]:
+        return None
+    return {"ratio": T["ratio"], "life": curve(T["lifetime"]), "width": curve(T["widthOverTrail"]),
+            "color": gradient(T["colorOverLifetime"]), "over": gradient(T["colorOverTrail"]),
+            "sizeW": bool(T["sizeAffectsWidth"]), "inherit": bool(T["inheritParticleColor"]), **mat}
 
 
 def extract(bundles_root, rel, root_name, out_dir, unit=1.0, offset=(0.0, 0.0), world=WORLD, group=None):
@@ -295,6 +314,9 @@ def extract(bundles_root, rel, root_name, out_dir, unit=1.0, offset=(0.0, 0.0), 
         if F["enabled"]:
             mods["force"] = {"x": curve(F["x"]), "y": curve(F["y"]), "z": curve(F["z"]), "world": bool(F["inWorldSpace"])}
         sysrep["mods"] = mods
+        trail = _trail(b, p.get("TrailModule") or {}, r.get("m_Materials", []), out_dir, textures)
+        if trail:
+            sysrep["trail"] = trail
         systems.append(sysrep)
     rep = {"version": VERSION, "world": world, "root": root_name, "systems": systems}
     with open(os.path.join(out_dir, "particles.json"), "w", encoding="utf-8") as f:

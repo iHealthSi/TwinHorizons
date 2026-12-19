@@ -5,9 +5,12 @@ Run: python -I test_game_audio_files.py
 """
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import game_audio as ga  # noqa: E402
@@ -77,12 +80,54 @@ class Index(unittest.TestCase):
 
     def test_bundles_once_in_order(self):
         self.assertEqual(self.ix.bank("UI_MUSIC"), b"ui-a")
-        self.assertEqual(self.calls, [self.norm(self.a), self.norm(self.b)])
+        self.assertEqual(self.calls, [self.norm(self.a), self.norm(self.b), self.norm(self.a)])   # scan, then the asset
         self.assertEqual(self.ix.wem(456), b"w456b")
         self.assertEqual(self.ix.wem(789), b"w789")
         self.assertIsNone(self.ix.bank("Nope"))
         self.assertIsNone(self.ix.wem(1))
-        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.calls.count(self.norm(self.a)), 3)   # one scan, then one read per asset taken
+        self.assertEqual(self.calls.count(self.norm(self.b)), 2)
+
+    def test_payloads_not_kept_after_scan(self):
+        """The scan keeps names and bundle paths only; payload bytes are not held by the index."""
+        self.assertIsNone(self.ix.bank("Nope"))
+        self.assertEqual(self.ix._cache, {})
+        self.assertEqual(sorted(self.ix._where), ["456.wem", "789.wem", "new_music.bnk", "ui_music.bnk"])
+        self.assertTrue(all(isinstance(v[0], str) for v in self.ix._where.values()))
+
+    def test_cache_bounded_and_repeat_is_cached(self):
+        n = 40
+        fake = {"b%d.wem" % i: b"x%d" % i for i in range(n)}
+        calls = []
+
+        def load(path):
+            calls.append(path)
+            return fake
+
+        ix = ga.AudioIndex(self.d, load_bundle=load)
+        for i in range(n):
+            self.assertEqual(ix.wem("b%d" % i), b"x%d" % i)
+        self.assertLessEqual(len(ix._cache), ga.AudioIndex.CACHE_MAX)
+        before = len(calls)
+        self.assertEqual(ix.wem("b%d" % (n - 1)), b"x%d" % (n - 1))
+        self.assertEqual(len(calls), before)
+
+    def test_threads(self):
+        out, errs = [], []
+
+        def work():
+            try:
+                out.append((self.ix.bank("ui_music"), self.ix.wem(789)))
+            except Exception as e:
+                errs.append(e)
+
+        ts = [threading.Thread(target=work) for _ in range(8)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        self.assertEqual(errs, [])
+        self.assertEqual(out, [(b"ui-a", b"w789")] * 8)
 
     def test_loose_read_on_demand(self):
         """The loose folder holds ~380 MB: the index keeps names, and reads a file only when it is asked for."""
@@ -100,7 +145,7 @@ class Index(unittest.TestCase):
         self.assertEqual(ix.bank("ui_music"), b"ui-b")
         self.assertEqual(len(ix.errors), 1)
         self.assertIsNone(ix.bank("nope"))
-        self.assertEqual(self.calls, [self.norm(self.a), self.norm(self.b)])
+        self.assertEqual(self.calls, [self.norm(self.a), self.norm(self.b), self.norm(self.b)])
 
     def test_missing_folders(self):
         e = tempfile.mkdtemp()
@@ -151,11 +196,43 @@ class Decode(unittest.TestCase):
         """A reader serves base.wav or base.ogg as soon as it exists: the tools write other names."""
         base = os.path.join(self.d, "w")
         ga.decode(b"abc", base, self.tools["vgm"], ffmpeg=self.tools["ff"])
-        self.assertEqual(self.tool_out("vgm-out.txt"), base + ".part.wav")
-        self.assertEqual(self.tool_out("ff-out.txt"), base + ".part.ogg")
+        self.assertRegex(self.tool_out("vgm-out.txt"), r"\.part-\d+-\d+-\d+\.wav$")
+        self.assertTrue(self.tool_out("vgm-out.txt").startswith(base + ".part-"))
+        self.assertRegex(self.tool_out("ff-out.txt"), r"\.part-\d+-\d+-\d+\.ogg$")
+        first = self.tool_out("vgm-out.txt")
         ga.decode(b"abc", base, self.tools["vgm"])
-        self.assertEqual(self.tool_out("vgm-out.txt"), base + ".part.wav")
+        self.assertRegex(self.tool_out("vgm-out.txt"), r"\.part-\d+-\d+-\d+\.wav$")
+        self.assertNotEqual(self.tool_out("vgm-out.txt"), first)
         self.assertEqual(self.left(base), [".wav"])
+        self.assertEqual([f for f in os.listdir(self.d) if ".part" in f], [])
+
+    def test_timeout(self):
+        base = os.path.join(self.d, "to")
+        seen = []
+
+        def boom(cmd, **kw):
+            seen.append(kw)
+            raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+
+        with mock.patch.object(ga.subprocess, "run", boom):
+            with self.assertRaises(RuntimeError) as cm:
+                ga.decode(b"abc", base, self.tools["vgm"], ffmpeg=self.tools["ff"])
+        self.assertIn("60 seconds", str(cm.exception))
+        self.assertEqual(seen[0]["timeout"], 60)
+        self.assertEqual(self.left(base), [])
+        self.assertEqual([f for f in os.listdir(self.d) if ".part" in f], [])
+
+    def test_every_run_has_a_timeout(self):
+        base = os.path.join(self.d, "tm")
+        real, seen = subprocess.run, []
+
+        def spy(cmd, **kw):
+            seen.append(kw.get("timeout"))
+            return real(cmd, **kw)
+
+        with mock.patch.object(ga.subprocess, "run", spy):
+            ga.decode(b"abc", base, self.tools["vgm"], ffmpeg=self.tools["ff"])
+        self.assertEqual(seen, [60, 60])
 
     def test_other_extension(self):
         base = os.path.join(self.d, "y")
@@ -186,7 +263,7 @@ class Decode(unittest.TestCase):
 
     def test_stale_output_not_taken(self):
         base = os.path.join(self.d, "old")
-        for e in (".ogg", ".wav", ".part.ogg", ".part.wav"):
+        for e in (".ogg", ".wav"):
             write(base + e, b"OLD")
         with self.assertRaises(RuntimeError):
             ga.decode(b"abc", base, self.tools["vgm"], ffmpeg=self.tools["silent"])

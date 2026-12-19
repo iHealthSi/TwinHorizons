@@ -16,6 +16,8 @@ public sealed class MainForm : Form
     readonly TabControl tabs = new() { Dock = DockStyle.Fill, Padding = new Point(14, 5) };
     readonly List<ToolTab> toolTabs = new();
     Task<CoreWebView2Environment>? webEnv;
+    bool pythonReady;
+    readonly Label looking = new() { Text = "Looking for Python…", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, ForeColor = SystemColors.GrayText };
 
     public MainForm(string root, string configPath)
     {
@@ -37,12 +39,24 @@ public sealed class MainForm : Form
         list.DropDownItems.Add("Open the repository folder", null, (_, _) => Shell(root));
         menu.Items.Add(list);
         MainMenuStrip = menu;
+        Controls.Add(looking);
         Controls.Add(tabs);
         Controls.Add(menu);
 
         tabs.SelectedIndexChanged += (_, _) => (tabs.SelectedTab?.Tag as ToolTab)?.Shown();
         FormClosing += OnClosing;
-        Load += (_, _) => { FindPython(); Reload(); };
+        Load += async (_, _) =>
+        {
+            tabs.Visible = false;
+            try { await FindPython(); }
+            finally
+            {
+                pythonReady = true;
+                Controls.Remove(looking);
+                tabs.Visible = true;
+                Reload();
+            }
+        };
     }
 
     public string Root => root;
@@ -53,17 +67,35 @@ public sealed class MainForm : Form
     public Dictionary<string, string> CommonEnv { get; private set; } = new();
 
     /// <summary>One WebView2 profile for all tabs, next to the exe (webview2).</summary>
-    public Task<CoreWebView2Environment> WebEnvironment() =>
-        webEnv ??= CoreWebView2Environment.CreateAsync(null, Path.Combine(AppContext.BaseDirectory, "webview2"));
+    // A failed start is not kept: the next page tries again.
+    public Task<CoreWebView2Environment> WebEnvironment() => webEnv is { IsFaulted: true } or { IsCanceled: true } ? (webEnv = CreateWebEnvironment()) : webEnv ??= CreateWebEnvironment();
 
-    void FindPython()
+    async Task<CoreWebView2Environment> CreateWebEnvironment()
     {
-        // Same rule as the .cmd launchers: py -3, else python; 3.10 or newer.
+        // The tools are portable: the profile stays in the app's folder, never in %APPDATA% or %LOCALAPPDATA%.
+        string dir = Path.Combine(AppContext.BaseDirectory, "webview2");
+        try
+        {
+            Directory.CreateDirectory(dir);
+            string probe = Path.Combine(dir, ".write-test");
+            File.WriteAllText(probe, "");
+            File.Delete(probe);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            throw new WritableFolderException($"The toolset needs a writable folder: its browser profile is kept in {dir}, which cannot be written ({e.Message}). Move the toolset to a folder you can write to.");
+        }
+        return await CoreWebView2Environment.CreateAsync(null, dir);
+    }
+
+    async Task FindPython()
+    {
+        // Same rule as the .cmd launchers: py -3, else python; 3.10 or newer. Off the UI thread: a stalled py or python must not freeze the window.
         foreach (var (exe, pre) in new[] { ("py", new[] { "-3" }), ("python", Array.Empty<string>()) })
         {
             try
             {
-                var (code, stdout) = ToolRun.Capture(exe, pre.Concat(new[] { "-c", "import sys;print(sys.executable if sys.version_info>=(3,10) else '')" }), root, 15000);
+                var (code, stdout) = await Task.Run(() => ToolRun.Capture(exe, pre.Concat(new[] { "-c", "import sys;print(sys.executable if sys.version_info>=(3,10) else '')" }), root, 15000));
                 string path = stdout.Trim();
                 if (code == 0 && path.Length > 0 && File.Exists(path)) { python = foundPython = path; return; }
             }
@@ -73,6 +105,7 @@ public sealed class MainForm : Form
 
     void Reload()
     {
+        if (!pythonReady) return;
         var running = toolTabs.Where(t => t.Running).ToList();
         if (running.Count > 0)
         {
@@ -121,6 +154,14 @@ public sealed class MainForm : Form
         foreach (var t in running) t.Stop();
     }
 
+    /// <summary>Opens an absolute http or https address in the default browser; any other text is ignored.</summary>
+    public void OpenWebUrl(string raw)
+    {
+        if (!Uri.TryCreate(raw, UriKind.Absolute, out var u) || (u.Scheme != Uri.UriSchemeHttp && u.Scheme != Uri.UriSchemeHttps)) return;
+        Shell(u.AbsoluteUri);
+    }
+
+    /// <summary>For the local menu commands only (a file or folder of the toolset). Never pass text from the log or a page.</summary>
     public void Shell(string target)
     {
         try { Process.Start(new ProcessStartInfo(target) { UseShellExecute = true }); }
@@ -168,7 +209,7 @@ sealed class ToolTab : Panel
             Dock = DockStyle.Fill, ReadOnly = true, WordWrap = true, DetectUrls = true, BorderStyle = BorderStyle.None,
             Font = new Font("Consolas", 10f), BackColor = Color.FromArgb(30, 31, 34), ForeColor = Color.FromArgb(222, 224, 228),
         };
-        log.LinkClicked += (_, e) => main.Shell(e.LinkText!);
+        log.LinkClicked += (_, e) => main.OpenWebUrl(e.LinkText ?? "");
 
         var bar = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 8, Padding = new Padding(6, 4, 6, 4) };
         void Add(Control c) { c.Margin = new Padding(3, 3, 3, 3); c.Anchor = AnchorStyles.Left; bar.Controls.Add(c); }
@@ -180,7 +221,7 @@ sealed class ToolTab : Panel
             var reload = new Button { Text = "Reload", AutoSize = true };
             reload.Click += (_, _) => { if (pageShown) web.Reload(); };
             var browser = new Button { Text = "Open in browser", AutoSize = true };
-            browser.Click += (_, _) => main.Shell(def.Url!);
+            browser.Click += (_, _) => main.OpenWebUrl(def.Url!);
             toggle.Click += (_, _) => ShowPage(!web.Visible);
             Add(startStop); Add(reload); Add(browser); Add(toggle); Add(state);
             Controls.Add(web);
@@ -309,14 +350,14 @@ sealed class ToolTab : Panel
                 {
                     await web.EnsureCoreWebView2Async(await main.WebEnvironment());
                     // Links that open a new window go to the normal browser.
-                    web.CoreWebView2!.NewWindowRequested += (_, e) => { e.Handled = true; main.Shell(e.Uri); };
+                    web.CoreWebView2!.NewWindowRequested += (_, e) => { e.Handled = true; main.OpenWebUrl(e.Uri); };
                 }
                 if (!pageShown) web.CoreWebView2!.Navigate(Def.Url!);
                 pageShown = true;
             }
             catch (Exception e)
             {
-                Write("[toolset] could not show the page (WebView2 runtime?): " + e.Message);
+                Write(e is WritableFolderException ? "[toolset] " + e.Message : "[toolset] could not show the page (WebView2 runtime?): " + e.Message);
                 return;
             }
         }
@@ -357,3 +398,5 @@ sealed class ToolTab : Panel
         base.Dispose(disposing);
     }
 }
+
+sealed class WritableFolderException(string message) : Exception(message);

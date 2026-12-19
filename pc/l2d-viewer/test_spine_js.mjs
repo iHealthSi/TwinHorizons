@@ -1,8 +1,9 @@
 // Checks of the page's Spine player (web/spine.js) on small hand-made skeletons, with the values the Spine 3.8 JSON
 // format defines. Run: node test_spine_js.mjs   (test_spine.py runs it too). Last line: SPINE JS OK.
 import { parseAtlas, SkeletonData, Skeleton, Animation, computeWorldVertices } from "./web/spine.js";
-import { evalCurve, evalGradient, ParticleSystem } from "./web/particles.js";
+import { Batch, evalCurve, evalGradient, ParticleSystem } from "./web/particles.js";
 import { evalRigCurve } from "./web/rig-model.js";
+import { fitScene, DEFAULT_ASPECT } from "./web/screen.js";
 
 let failed = 0;
 const near = (a, b, eps = 1e-3) => Math.abs(a - b) <= eps;
@@ -187,6 +188,137 @@ r270
   check("limit velocity with dampen 1 holds the limit", near(sp, 2), sp);
   const z = ps.parts.map((p) => p.p[2]);
   check("box shape emits along +Z", z.every((v) => v > 0));
+  // a burst at the loop's end comes with the next loop's first one (Unity 2018.4.36f1: 150 + 150 sparks at once), not at
+  // the very start
+  const ends = new ParticleSystem({ ...def, rate: C(0), bursts: [{ t: 0, n: C(3), cycles: 1, every: 0.01, p: 1 }, { t: 1, n: C(2), cycles: 1, every: 0.01, p: 1 }] }, 72, null, 1), seen = [];
+  for (const dt of [0.5, 0.4, 0.2, 0.8, 0.2]) { ends.update(dt); seen.push(ends.parts.length); }
+  check("a burst at the loop's end", seen.join() === "3,3,8,8,13", seen);
+  // the start delay moves the whole timeline once: duration 1, bursts of 3 at 0.5, 1.5 and 2.5 s
+  const late = new ParticleSystem({ ...def, rate: C(0), delay: C(0.5) }, 72, null, 1), counts = [];
+  for (const dt of [0.45, 0.1, 0.9, 0.1, 0.9, 0.1]) { late.update(dt); counts.push(late.parts.length); }
+  check("start delay", counts.join() === "0,3,3,6,6,9", counts);
+  late.reset();
+  late.update(0.45);
+  check("start delay after a reset", late.parts.length === 0, late.parts.length);
+  late.update(0.1);
+  check("age counts from the delayed start", near(late.parts[0].age, 0.05), late.parts[0].age);
+  const warm = new ParticleSystem({ ...def, prewarm: true, delay: C(0.5) }, 72, null, 1);
+  check("a prewarmed system has no start delay", warm.parts.length > 0 && warm.wait === 0, warm.wait);
+  // a loop video: the delay turns round inside the period
+  const per = new ParticleSystem({ ...def, init: { ...def.init, life: C(0.2) }, rate: C(0), bursts: [{ t: 0.75, n: C(3), cycles: 1, every: 0.01, p: 1 }], delay: C(0.5) }, 72, null, 1);
+  per.setPeriod(10, 10);
+  const born = [];
+  for (let i = 0; i < 20; i++) { per.update(0.1); if (per.parts.some((p) => p.age <= 0.1001)) born.push(i); }
+  check("start delay in a loop video", born.join() === "2,12", born);
+}
+
+{ // particles.js: trails. Expected numbers: ParticleSystemRenderer.BakeTrailsMesh in Unity 2018.4.36f1 for one particle
+  // that flies along +X at speed 1 (life 2, size 0.4, trail lifetime 0.2, width 1 -> 0, colour white -> orange -> clear)
+  const C = (s) => ({ m: 0, s, n: s }), lin = { m: 1, s: 1, n: 1, c: [[0, 1, -1, -1], [1, 0, -1, -1]] }, W = { m: 0, a: [1, 1, 1, 1], b: [1, 1, 1, 1] };
+  const trail = { ratio: 1, life: C(0.2), width: lin, sizeW: true, inherit: false, over: W, tex: "t", tint: [1, 1, 1, 1], gain: 2, blend: "add", st: [1, 1, 0, 0],
+    color: { ...W, m: 1, g: { c: [[0, 1, 1, 1], [1, 1, 0.5, 0]], a: [[0, 1], [1, 0]], fixed: false } } };
+  const base = { name: "r", group: "front", pos: [0, 0, 0], rot: [0, Math.SQRT1_2, 0, Math.SQRT1_2], scale: [1, 1, 1], ownScale: [1, 1, 1], scaling: 1,
+    duration: 10, loop: false, prewarm: false, speed: 1, init: { life: C(2), speed: C(1), size: C(0.4), sizeY: C(0.4), size3D: false, rot: C(0), flip: 0,
+      color: { m: 0, a: [0.5, 0.25, 1, 0.5], b: [1, 1, 1, 1] }, gravity: C(0), max: 10 },
+    shape: { on: false, rot: [0, 0, 0], pos: [0, 0, 0], randDir: 0, sphDir: 0 }, rate: C(0), bursts: [{ t: 0, n: C(1), cycles: 1, every: 0.01, p: 1 }],
+    render: { mode: 0, tint: [1, 1, 1, 1], blend: "alpha" }, mods: {}, trail };
+  // the ribbon's points, head first: [x, y, half width, u], the light and the image row on the right of the way
+  const bake = (def, t) => {
+    const ps = new ParticleSystem(def, 1, {}, 1, "trail"), out = { pts: [], n: 0 };
+    for (let i = 0; i < Math.round(t * 50); i++) ps.update(0.02);
+    ps.draw({ draw: (tex, v, uv, idx, light, dark, blend) => {
+      if (tex !== "trail") { check("the particles are drawn before the trails", !out.n); return; }
+      Object.assign(out, { n: out.n + 1, light, blend, top: uv[1], tris: idx.length / 3, first: [v[0], v[1]] });
+      for (let i = 0; i < v.length; i += 4) out.pts.push([(v[i] + v[i + 2]) / 2, (v[i + 1] + v[i + 3]) / 2, Math.hypot(v[i] - v[i + 2], v[i + 1] - v[i + 3]) / 2, uv[i]]);
+    } });
+    return out;
+  };
+  const lin1 = (v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+  for (const [t, head, tail] of [[0.1, 0.1, 0], [0.3, 0.3, 0], [1, 1, 0.6], [1.9, 1.9, 1.5]]) {
+    const b = bake(base, t), p = b.pts, z = p[p.length - 1];
+    check("trail ends at " + t, near(p[0][0], head) && near(z[0], tail) && near(p[0][3], 0) && near(z[3], 1), [p[0], z]);
+    check("trail width and texture at " + t, p.every((q) => near(q[2], 0.2 * (1 - q[3])) && near(q[0], head - (head - tail) * q[3])), p);
+    check("trail triangles", b.tris === 2 * (p.length - 1) && b.n === 1 && b.blend === 1, b);
+  }
+  const b1 = bake(base, 1);
+  // engine vertex colour at 1 s: 255, 193, 130, 130
+  check("trail colour follows the particle's age", near(b1.light[0], 2) && near(b1.light[1], 2 * lin1(0.75)) && near(b1.light[2], 2 * lin1(0.5)) && near(b1.light[3], 1), b1.light);
+  check("the image's top lies right of the way", b1.top === 0 && b1.first[1] < 0, [b1.top, b1.first]);
+  const bi = bake({ ...base, trail: { ...trail, inherit: true } }, 1);      // engine: 128, 48, 130, 65
+  check("an inherited colour", near(bi.light[0], 2 * lin1(0.5)) && near(bi.light[1], 2 * lin1(0.1875)) && near(bi.light[3], 0.5), bi.light);
+  const bs = bake({ ...base, mods: { size: { x: lin, y: lin, sep: false } } }, 1);      // engine: size 0.2 at 1 s
+  check("the trail is as wide as the particle is now", near(bs.pts[0][2], 0.1), bs.pts[0]);
+  const bk = bake({ ...base, ownScale: [0.1, 0.1, 0.1], scale: [1.2, 1.2, 1.2] }, 1);   // engine: 0.1 .. 0.06, half width 0.02
+  check("local scaling", near(bk.pts[0][0], 0.1) && near(bk.pts[0][2], 0.02) && near(bk.pts[bk.pts.length - 1][0], 0.06), bk.pts[0]);
+  // slowed down: u and the width go by the length of the way, not by its time
+  const bl = bake({ ...base, mods: { limit: { mag: C(0), dampen: 0.1, sep: false } } }, 1), q = bl.pts, all = q[0][0] - q[q.length - 1][0];
+  check("a slowed trail goes by length", all < 0.05 && q.every((x) => near(x[3], (q[0][0] - x[0]) / all)), q);
+  // one that has not moved, or has no trail in its file, draws none
+  check("no trail without a way", bake({ ...base, init: { ...base.init, speed: C(0) } }, 1).n === 0);
+  check("no trail module", bake({ ...base, trail: undefined }, 1).n === 0);
+}
+
+{ // particles.js: many pieces in few calls, the order kept
+  const calls = [], b = new Batch({ drawLit: (tex, d, idx, blend) => calls.push({ tex, blend, d: [...d], idx: [...idx] }) });
+  const V4 = [0, 0, 0, 1, 1, 1, 1, 0], U4 = [0, 1, 0, 0, 1, 0, 1, 1], Q = [0, 1, 2, 2, 3, 0];
+  b.draw("a", V4, U4, Q, [1, 2, 3, 4], null, 1);
+  b.draw("a", V4, U4, Q, [5, 6, 7, 8], null, 1);
+  b.draw("b", V4, U4, Q, [1, 1, 1, 1], null, 1);
+  b.draw("b", V4, U4, Q, [1, 1, 1, 1], null, 0);
+  b.flush();
+  b.flush();
+  check("one call for each texture and blend mode", calls.map((c) => c.tex + c.blend + ":" + c.idx.length).join() === "a1:12,b1:6,b0:6", calls.length);
+  check("each piece keeps its light and its corners", calls[0].idx.slice(6).join() === "4,5,6,6,7,4" && calls[0].d.slice(32, 40).join() === "0,0,0,1,5,6,7,8", calls[0].d);
+  for (let i = 0; i < 20000; i++) b.draw("a", V4, U4, Q, [1, 1, 1, 1], null, 1);
+  b.flush();
+  check("no call over 65535 corners", calls.slice(3).every((c) => c.d.length / 8 <= 65535) && calls.slice(3).reduce((n, c) => n + c.idx.length, 0) === 120000, calls.length);
+}
+
+{ // particles.js: the stretched quad. Expected corners: ParticleSystemRenderer.BakeMesh in Unity 2018.4.36f1 for a
+  // particle at 0,0 with velocity 2,0, start size 3 (3D: 3 x 1). Rows: size3D, length scale, velocity scale, far end x.
+  const C = (s) => ({ m: 0, s, n: s });
+  for (const [size3D, len, vel, far] of [[true, 2, 0, -2], [true, 2, 0.5, -3], [true, -2, 0, 2], [true, -2, 0.5, 1],
+    [false, 2, 0, -6], [false, 2, 0.5, -7], [false, -2, 0, 6], [false, -2, 0.5, 5]]) {
+    const def = { name: "s", group: "front", pos: [0, 0, 0], rot: [0, 0, 0, 1], scale: [1, 1, 1], ownScale: [1, 1, 1], scaling: 0,
+      duration: 1, loop: true, prewarm: false, speed: 1, init: { life: C(100), speed: C(0), size: C(3), sizeY: C(1), size3D,
+        rot: C(0), flip: 0, color: { m: 0, a: [1, 1, 1, 1], b: [1, 1, 1, 1] }, gravity: C(0), max: 1 },
+      shape: { on: false, rot: [0, 0, 0], pos: [0, 0, 0], randDir: 0, sphDir: 0 }, rate: C(0), bursts: [], render: { mode: 1, len, vel, tint: [0.5, 1, 1, 0.75], gain: 2, blend: "alpha" }, mods: {} };
+    const ps = new ParticleSystem(def, 72, {}, 1);
+    ps.emit();
+    ps.parts[0].vis = [2, 0, 0];
+    const at = {};
+    ps.draw({ draw: (tex, v, uv, idx, light) => {
+      // the colour linear, times the shader's gain; nothing is limited before the shader
+      check("particle light", [0.428, 2, 2, 1.5].every((x, i) => near(light[i], x)), light); for (let i = 0; i < 4; i++) at[uv[2 * i] + "," + uv[2 * i + 1]] = [v[2 * i], v[2 * i + 1]]; } });
+    // image rows: v 0 is the top; u 0 is at the particle, u 1 at the far end; the top lies left of the way there
+    const top = far > 0 ? 1.5 : -1.5;
+    const want = { "0,0": [0, top], "1,0": [far, top], "1,1": [far, -top], "0,1": [0, -top] };
+    check(`stretched quad: 3D ${size3D}, length ${len}, velocity ${vel}`,
+      Object.keys(want).every((k) => at[k] && near(at[k][0], want[k][0]) && near(at[k][1], want[k][1])), JSON.stringify(at));
+  }
+}
+
+{ // particles.js: a billboard with local alignment (Unity: 2) turns with its object, one with view alignment (0) does not
+  const C = (s) => ({ m: 0, s, n: s }), h = Math.PI / 4;       // the object is turned 90 degrees about z
+  for (const [align, want] of [[0, [-2, -1]], [2, [1, -2]]]) {
+    const def = { name: "b", group: "front", pos: [0, 0, 0], rot: [0, 0, Math.sin(h), Math.cos(h)], scale: [1, 1, 1],
+      ownScale: [1, 1, 1], scaling: 0, duration: 1, loop: true, prewarm: false, speed: 1, init: { life: C(9), speed: C(0), size: C(4),
+        sizeY: C(2), size3D: true, rot: C(0), flip: 0, color: { m: 0, a: [1, 1, 1, 1], b: [1, 1, 1, 1] }, gravity: C(0), max: 1 },
+      shape: { on: false, rot: [0, 0, 0], pos: [0, 0, 0], randDir: 0, sphDir: 0 }, rate: C(0), bursts: [],
+      render: { mode: 0, align, tint: [1, 1, 1, 1], blend: "alpha" }, mods: {} };
+    const ps = new ParticleSystem(def, 72, {}, 1);
+    ps.emit();
+    ps.draw({ draw: (tex, v) => check("billboard alignment " + align, near(v[0], want[0]) && near(v[1], want[1]), [...v]) });
+  }
+}
+
+{ // screen.js: a login picture covers the screen, and grows on a screen wider than 16:9 (UI_Login BackgroundAdapter)
+  for (const [aspect, wide, w, h] of [[DEFAULT_ASPECT, true, 1901.25, 1425.9375], [16 / 9, true, 1280, 960], [4 / 3, true, 960, 720],
+    [DEFAULT_ASPECT, false, 1560, 1170]]) {
+    const im = { x: 0, y: 0, w: 1, h: 1, fit: "cover", src: [1920, 1440], ...(wide ? { wide: 16 / 9 } : {}) };
+    fitScene({}, aspect, [im]);
+    check(`cover at ${aspect.toFixed(3)}, wide ${wide}`, near(im.w, w, 0.01) && near(im.h, h, 0.01), [im.w, im.h]);
+  }
 }
 
 { // rig-model.js: Unity streamed curves (cubic per key in the time since the key), constants

@@ -180,10 +180,14 @@ class Files:
         os.replace(tmp, out)
 
 
+WINDOWS_RESERVED = {'CON', 'PRN', 'AUX', 'NUL'} | {'%s%d' % (n, i) for n in ('COM', 'LPT') for i in range(1, 10)}
+
+
 def safe_parts(path):
     parts = path.split('/')
     if (not path or path.startswith('/') or '\\' in path or ':' in path or any(ord(c) < 32 for c in path)
-            or any(p in ('', '.', '..') for p in parts)):
+            or any(p in ('', '.', '..') for p in parts)
+            or any(p[-1] in (' ', '.') or p.split('.', 1)[0].upper() in WINDOWS_RESERVED for p in parts)):
         sys.exit('unsafe path in the signed list: %r' % path)
     return parts
 
@@ -231,7 +235,9 @@ class State:
         self.rows[rel] = [st.st_size, st.st_mtime_ns, sha256]
 
     def save(self):
-        self.path.write_text(json.dumps(self.rows, separators=(',', ':')), encoding='utf8')
+        tmp = self.path.with_name(self.path.name + '.tmp')
+        tmp.write_text(json.dumps(self.rows, separators=(',', ':')), encoding='utf8')
+        os.replace(tmp, self.path)
 
 
 # ---------- unpack ----------
@@ -290,7 +296,27 @@ def unpack_release(files, game, state, force):
             state.note('game.apk', apk, g['sha256'])
             say('game app written')
         else:
-            say('note: the game app of this version is not in the given files (the full file has it)')
+            have = tp.sha_file(apk) if apk.is_file() else ''
+            delta = next((d for d in body.get('apkDeltas', []) if d['sourceSha256'] == have and d['file'] in files.parts), None)
+            if delta:   # an update file carries the game app as a delta from the one unpacked before
+                tmp = apk.with_name('game.apk.delta')
+                try:
+                    files.extract(delta['file'], delta['size'], delta['sha256'], tmp)
+                    try:
+                        data_new = tp.apply_delta(apk, tmp.read_bytes())
+                    except ValueError:
+                        sys.exit('%s: the game app delta does not fit: download the full file' % delta['file'])
+                    if len(data_new) != g['size'] or hashlib.sha256(data_new).hexdigest() != g['sha256']:
+                        sys.exit('the rebuilt game app differs from the signed list: download the full file')
+                    part = apk.with_name('game.apk.part')
+                    part.write_bytes(data_new)
+                    os.replace(part, apk)
+                finally:
+                    tmp.unlink(missing_ok=True)
+                state.note('game.apk', apk, g['sha256'])
+                say('game app rebuilt from the update')
+            else:
+                say('note: the game app of this version is not in the given files (the full file has it)')
     state.save()
     (game / 'manifest.json').write_bytes(manifest_bytes)
     (game / 'manifest.sig').write_bytes(signature)

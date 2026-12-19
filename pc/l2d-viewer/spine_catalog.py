@@ -25,12 +25,13 @@ import catalog
 
 SPINE_FILE = re.compile(r"^(girl\d+)_(2da[0-9a-z_]+)\.u$", re.I)
 FRAME = (1560.0, 720.0)
-TITLE_VERSION = 4   # bump when a title's layout changes: cached titles are made again
+TITLE_VERSION = 6   # bump when a title's layout changes: cached titles are made again
 # UI_Login.prefab CanvasScaler: reference 1280 x 720, match height (m_MatchWidthOrHeight 1). On every phone the
 # login canvas is 720 high and 720 x (screen width / height) wide; centre-anchored parts (logo, girls) keep their
 # offsets, pictures "stretch" (fill the canvas) or "cover" (fill it, keep their shape) refit in web/screen.js.
 # Default: the Galaxy S24+ (2340 x 1080) -> FRAME.
 CANVAS_H = 720.0
+WIDE = 16 / 9       # UI_Login:BackgroundAdapter: on a wider screen the picture grows by (screen shape) / (16 / 9)
 LOGO = {"sprite": "login_bg_title_Mul", "bundle": "ui_tx/ui_login.u", "size": (848.0, 292.0), "scale": 0.68}
 SPINE_RECT = (-15.5, -106.76)
 TITLES = {
@@ -292,7 +293,9 @@ def extract_title(bundles, name, out_dir):
         if p:
             w, h = unity_spine.picture(p, os.path.join(out_dir, "bg.png"))
             k = max(fw / w, fh / h)                      # cover the screen, keep the picture's shape
-            images.append({"file": "bg.png", "x": 0, "y": 0, "w": w * k, "h": h * k, "fit": "cover", "src": [w, h]})
+            k *= max(1.0, fw / fh / WIDE)
+            images.append({"file": "bg.png", "x": 0, "y": 0, "w": w * k, "h": h * k, "fit": "cover", "src": [w, h],
+                           "wide": WIDE})
     front = []
     lp = picture_bundle(bundles, LOGO["bundle"])
     if lp:
@@ -333,7 +336,7 @@ def extract_title(bundles, name, out_dir):
 # that is not clear gives way to that rule: 1.9424 for a skeleton less than 1350 high, else 1, at the card centre [INFER].
 CARD = (1080.0, 1920.0)
 HALF_BOARD = 1080.0 / 556.0
-CARD_VERSION = 3   # bump when card scenes change: card.json is made again
+CARD_VERSION = 6   # bump when card scenes change: card.json is made again
 
 
 def card_layouts():
@@ -493,16 +496,65 @@ def _skin_group(names):
     return "back" if any(n in ("BackEff", "Back") or n.startswith("BackCard") for n in names[1:]) else "front"
 
 
-def skin_background(bundles, key):
+def suit_bg_prefab(tables, key):
+    """The BgPrefab ("SpineBg/Girl12_2da7002") of the girl/spinesuit.txt row whose girl and ModelId match key
+    (girlNN/l2dM or girlNN/2daM), or None. The game takes the skin background from this column
+    (GirlConfig:SetSpineBg): Live2D skins have one too (Eksistere's EX City, girl12/l2d7002, and the vow skins
+    l2dNN5018), and its name may differ from the model's."""
+    m = re.match(r"girl(\d+)/(?:l2d|2da)(\d+)$", key)
+    path = os.path.join(tables, "girl", "spinesuit.txt") if tables else None
+    if not m or not path or not os.path.isfile(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    head = next((i for i, ln in enumerate(lines[:6]) if ln.startswith("GirlId\t")), None)
+    if head is None:
+        return None
+    cols = lines[head].split("\t")
+    for ln in lines[head + 1:]:
+        row = dict(zip(cols, ln.split("\t")))
+        if (row.get("GirlId", "").strip() == str(int(m.group(1))) and row.get("ModelId", "").strip() == m.group(2)
+                and row.get("BgPrefab", "").strip()):
+            return row["BgPrefab"].strip()
+    return None
+
+
+def suit_screen_scale(tables, key):
+    """The scale the game shows the model at on the home screen: live2d/ui_pos.txt, column ui_main ("scale;x,y"). The
+    UI camera shows 10 world units over the screen's height, so one world unit is 1 / scale of a model unit. 1.0
+    without a row."""
+    m = re.match(r"girl(\d+)/(?:l2d|2da)(\d+)$", key)
+    path = os.path.join(tables, "live2d", "ui_pos.txt") if tables else None
+    if not m or not path or not os.path.isfile(path):
+        return 1.0
+    with open(path, encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    head = next((i for i, ln in enumerate(lines[:6]) if ln.startswith("girlId\t")), None)
+    if head is None:
+        return 1.0
+    cols = lines[head].split("\t")
+    for ln in lines[head + 1:]:
+        row = dict(zip(cols, ln.split("\t")))
+        if row.get("girlId", "").strip() == str(int(m.group(1))) and row.get("suitId", "").strip() == m.group(2):
+            try:
+                scale = float(row.get("ui_main", "").split(";")[0])
+            except ValueError:
+                return 1.0
+            return scale if scale > 0 else 1.0
+    return 1.0
+
+
+def skin_background(bundles, key, prefab=None):
     """(root name, [(bundle, sprite name, x, y, w, h)]) of a dress-up skin's background prefab, in skeleton units with
-    y up and (0, 0) the Spine's origin; None when the skin has none. Inactive parts are left out."""
+    y up and (0, 0) the Spine's origin; None when the skin has none. Inactive parts are left out. prefab: the
+    BgPrefab of the suit table (suit_bg_prefab); without it, the prefab named like the model."""
     import struct
     import UnityPy
     path = picture_bundle(bundles, SKIN_BG_BUNDLE)
     if not path:
         return None
     girl, suit = key.split("/")
-    want = "prefabs/spinebg/%s_%s.prefab" % (girl, suit)
+    want = ("prefabs/%s.prefab" % prefab.lower() if prefab else "prefabs/spinebg/%s_%s.prefab" % (girl, suit))
     env = UnityPy.load(path)
     objs = {o.path_id: o for o in env.objects}
     root, deps = None, []
@@ -567,13 +619,44 @@ def skin_background(bundles, key):
     return top["m_Name"], pics
 
 
-def extract_skin_scene(bundles, key, model_dir):
-    """Write card.json (same shape as an animated card's), its pictures (card-bg.png, card-back-N.png) and
-    particles.json into the Spine model's folder when the dress-up skin has a background prefab; returns the scene or
-    None."""
+def extract_live2d_backdrop(bundles, key, model_dir, prefab, scale=1.0):
+    """A Live2D skin's background prefab (suit_bg_prefab): backdrop.json, its pictures (backdrop-N.png) and
+    backdrop-particles.json in the model's folder, in model units (Unity units = Cubism units: the prefab hangs under
+    the model, GirlConfig:SetSpineBg). scale: suit_screen_scale, for the particles sized in world units. Returns the
+    scene or None."""
     import unity_particles
     import unity_spine
-    found = skin_background(bundles, key)
+    found = skin_background(bundles, key, prefab)
+    if not found:
+        return None
+    root_name, pics = found
+    back = []
+    for i, (dep, sprite, x, y, w, h) in enumerate(pics):
+        name = "backdrop-%d.png" % i
+        unity_spine.picture(picture_bundle(bundles, dep), os.path.join(model_dir, name), sprite)
+        back.append({"file": name, "x": round(x / SKIN_UNIT, 5), "y": round(y / SKIN_UNIT, 5),
+                     "w": round(w / SKIN_UNIT, 5), "h": round(h / SKIN_UNIT, 5), "source": dep})
+    scene = {"back": back, "prefab": root_name.strip(), "version": CARD_VERSION}
+    sp = picture_bundle(bundles, SKIN_BG_BUNDLE)
+    tmp = os.path.join(model_dir, "backdrop-fx")
+    prep = unity_particles.extract(sp[: -len(SKIN_BG_BUNDLE)].rstrip("/\\"), SKIN_BG_BUNDLE, root_name, tmp,
+                                   unit=1.0, offset=(0.0, 0.0), world=1.0 / scale, group=_skin_group)
+    if prep["systems"]:
+        scene["particles"] = "backdrop-fx/particles.json"
+    if not back and not prep["systems"]:
+        return None
+    with open(os.path.join(model_dir, "backdrop.json"), "w", encoding="utf-8") as f:
+        json.dump(scene, f, indent=1)
+    return scene
+
+
+def extract_skin_scene(bundles, key, model_dir, prefab=None, scale=1.0):
+    """Write card.json (same shape as an animated card's), its pictures (card-bg.png, card-back-N.png) and
+    particles.json into the Spine model's folder when the dress-up skin has a background prefab; returns the scene or
+    None. scale: suit_screen_scale, for the particles sized in world units."""
+    import unity_particles
+    import unity_spine
+    found = skin_background(bundles, key, prefab)
     if not found:
         return None
     root_name, pics = found
@@ -600,7 +683,7 @@ def extract_skin_scene(bundles, key, model_dir):
              "version": CARD_VERSION}
     sp = picture_bundle(bundles, SKIN_BG_BUNDLE)
     prep = unity_particles.extract(sp[: -len(SKIN_BG_BUNDLE)].rstrip("/\\"), SKIN_BG_BUNDLE, root_name, model_dir,
-                                   unit=SKIN_UNIT, offset=(-cx, -cy), world=SKIN_UNIT, group=_skin_group)
+                                   unit=SKIN_UNIT, offset=(-cx, -cy), world=SKIN_UNIT / scale, group=_skin_group)
     if prep["systems"]:
         scene["particles"] = "particles.json"
     if not back and not prep["systems"]:

@@ -153,7 +153,9 @@ class RealData(unittest.TestCase):
         self.assertAlmostEqual(sc["spine"]["scale"], 1.33)
         self.assertEqual([im["file"] for im in sc["back"]], ["bg.png"])
         bg = sc["back"][0]
-        self.assertTrue(bg["w"] >= 1560 and bg["h"] >= 720)          # the picture covers the screen
+        # 1900 x 1425 measured on the phone (2340 x 1080): the cover size times (19.5 / 9) / (16 / 9)
+        self.assertAlmostEqual(bg["w"], 1901.25)
+        self.assertAlmostEqual(bg["h"], 1425.9375)
         self.assertTrue(os.path.isfile(os.path.join(self.out, "logo.png")))
 
     def test_sprite_rig(self):
@@ -206,6 +208,9 @@ class RealData(unittest.TestCase):
         self.assertEqual(petal["scaling"], 2)
         self.assertAlmostEqual(petal["mods"]["limit"]["mag"]["s"], 2.0)
         self.assertEqual(petal["render"]["blend"], "add")
+        self.assertEqual((petal["render"]["tint"], petal["render"]["gain"]), ([1, 1, 1, 1], 1))   # its shader has no tint
+        flare = next(s for s in rep["systems"] if s["name"] == "E_wb_spot06 (11)")
+        self.assertEqual((flare["render"]["tint"], flare["render"]["gain"]), ([1, 1, 1, 1], 2))   # 2 * _TintColor
         for s in rep["systems"]:
             self.assertTrue(os.path.isfile(os.path.join(self.out, s["render"]["tex"])))
         self.assertEqual({s["group"] for s in rep["systems"]}, {"front", "back"})
@@ -237,9 +242,65 @@ class RealData(unittest.TestCase):
         self.assertEqual(g["title"]["section"], "title")
         self.assertEqual(g["props"]["section"], "props")
         m = {x["key"]: x for x in c["models"]}
-        self.assertEqual((m["girl304/2da09"]["group"], m["girl304/2da09"]["name"]), ("girl09", "Sketch"))
+        import oath_stars
+        lab = oath_stars.label(tables)
+        self.assertTrue(lab.endswith(" stars"))
+        self.assertEqual((m["girl304/2da09"]["group"], m["girl304/2da09"]["name"]), ("girl09", lab))
+        # all 16 core girls have one star picture: a Spine model (7 girls) or a still (the other 9)
+        stars = {x["group"] for x in c["models"] if x["name"] == lab and x["kind"] == lab}
+        self.assertEqual(stars, {"girl%02d" % i for i in range(1, 17)})
+        self.assertEqual(m["girl13/stars"]["format"], "image")
+        self.assertNotIn("girl09/stars", m)                              # girl 9 keeps her Spine model
         self.assertEqual(m["girl301/2da01"]["group"], "props")
         self.assertFalse(any(k.startswith("girl1002/") for k in m))       # each title screen shows them
+        self.assertNotIn("girl118", g)                                   # Final Backup is Yui
+        self.assertEqual((m["girl118/l2d01"]["group"], m["girl118/l2d01"]["name"]), ("girl16", "Final Backup"))
+
+    def test_story_scenes_count_as_used(self):
+        # the story scripts (com.u) load models through helpers: "call load_lielajin (2, ...)" = girl108/l2d02, the
+        # end of chapter 5 (masterstroke_51202)
+        import usage
+        r = usage.story_refs(DATA)
+        self.assertIn(2, r.get(108, ()))
+        self.assertIn(2, r.get(107, ()))
+        self.assertIn(80011, r.get(2, ()))
+        self.assertIn(501701, r.get(7, ()))
+
+    def test_live2d_skin_backdrop(self):
+        # the suit table gives Live2D skins a background prefab too (GirlConfig:SetSpineBg): Eksistere's EX City
+        import game_data
+        tables = game_data.materialize(DATA, os.path.join(self.out, "tables"))
+        self.assertEqual(spine_catalog.suit_bg_prefab(tables, "girl12/l2d7002"), "SpineBg/Girl12_2da7002")
+        self.assertIsNone(spine_catalog.suit_bg_prefab(tables, "girl12/2da7001"))      # no background in the game
+        d = os.path.join(self.out, "bd")
+        os.makedirs(d)
+        sc = spine_catalog.extract_live2d_backdrop(DATA, "girl12/l2d7002", d, "SpineBg/Girl12_2da7002")
+        self.assertEqual(len(sc["back"]), 1)
+        im = sc["back"][0]
+        self.assertAlmostEqual(im["w"], 0.997, places=2)          # model units: the model canvas is 1 x 1.17
+        self.assertTrue(os.path.isfile(os.path.join(d, im["file"])))
+
+    def test_skin_world_unit(self):
+        # particles with local scaling are sized in world units (10 = the screen's height); the game shows the model at
+        # the scale of live2d/ui_pos.txt, so one world unit is 1 / scale of a model unit
+        import game_data
+        tables = game_data.materialize(DATA, os.path.join(self.out, "tables"))
+        self.assertEqual(spine_catalog.suit_screen_scale(tables, "girl06/l2d7001"), 12.0)
+        self.assertEqual(spine_catalog.suit_screen_scale(tables, "girl10/2da7001"), 0.35)
+        self.assertEqual(spine_catalog.suit_screen_scale(tables, "girl10/2da9999"), 1.0)       # no row
+        self.assertEqual(spine_catalog.suit_screen_scale(None, "girl06/l2d7001"), 1.0)
+        d = os.path.join(self.out, "fw")
+        os.makedirs(d)
+        sc = spine_catalog.extract_live2d_backdrop(DATA, "girl06/l2d7001", d, "SpineBg/Girl06_2da7001", 12.0)
+        with open(os.path.join(d, *sc["particles"].split("/")), encoding="utf-8") as f:
+            rep = json.load(f)
+        self.assertAlmostEqual(rep["world"], 1 / 12)
+        trails = [s["trail"] for s in rep["systems"] if "trail" in s]      # the rockets' sparks
+        self.assertEqual(len(trails), 6)
+        for t in trails:
+            self.assertEqual((t["ratio"], t["life"]["s"], t["sizeW"], t["inherit"], t["over"]["m"], t["gain"], t["blend"]),
+                             (1.0, 0.2, True, False, 0, 2, "add"))
+            self.assertTrue(os.path.isfile(os.path.join(d, os.path.dirname(sc["particles"]), t["tex"])))
 
     def test_spine_skin_touches(self):
         # a dress-up skin reacts to touch from the same tables as Live2D: own rows only, regions x100 (skeleton units)
@@ -277,6 +338,44 @@ class RealData(unittest.TestCase):
         self.assertAlmostEqual(s, 1.0, delta=0.05)
         self.assertEqual(spine_catalog.card_layout("girl99/2da3999", 1000), (0.0, 0.0, spine_catalog.HALF_BOARD, "rule [INFER]"))
         self.assertEqual(spine_catalog.card_layout("girl99/2da3999", 1800)[2], 1.0)
+
+
+class Stars(unittest.TestCase):
+    def test_keys_and_label(self):
+        import l2d_viewer
+        import oath_stars
+        self.assertEqual(l2d_viewer.key_format("girl13/stars"), "image")
+        self.assertTrue(catalog.valid_key("girl13/stars"))
+        self.assertFalse(catalog.valid_key("girl13/starsx"))
+        self.assertFalse(oath_stars.is_key("girl130/stars"))
+        out = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, out, True)
+        self.assertEqual(oath_stars.label(out), "Oath stars")                  # no text table: the neutral label
+        with open(os.path.join(out, "lang.json"), "w", encoding="utf-8") as f:
+            json.dump({oath_stars.LABEL_KEY: "Some Mode"}, f)
+        self.assertEqual(oath_stars.label(out), "Some Mode stars")
+        self.assertEqual(oath_stars.find(out, out), {})                        # no oath scene: no rows
+
+    def test_arrange_uses_the_label(self):
+        m = {"key": "girl304/2da07", "kind": "Spine", "name": "Spine 07"}
+        self.assertEqual(catalog.arrange(m, {}, "X stars"), "girl07")
+        self.assertEqual((m["name"], m["kind"]), ("X stars", "X stars"))
+
+
+@unittest.skipUnless(DATA and os.path.isfile(os.path.join(DATA, "scenes", "ssc_promise.u")), "set TH_GAME for the real data")
+class StarsRealData(unittest.TestCase):
+    def test_resolves_all_sixteen(self):
+        import oath_stars
+        out = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, out, True)
+        girls = oath_stars.find(DATA, out)
+        self.assertEqual(sorted(girls), ["girl%02d" % i for i in range(1, 17)])
+        self.assertTrue(all(g["width"] > 0 and g["texture"] for g in girls.values()))
+        d = os.path.join(out, "girl13")
+        rep = oath_stars.extract(DATA, "girl13/stars", d)
+        self.assertEqual((rep["width"], rep["height"]), (girls["girl13"]["width"], girls["girl13"]["height"]))
+        self.assertTrue(oath_stars.current(d))
+        self.assertEqual(json.load(open(os.path.join(d, "rig.json"), encoding="utf-8"))["renderers"][0]["sprite"], 0)
 
 
 class Rig(unittest.TestCase):

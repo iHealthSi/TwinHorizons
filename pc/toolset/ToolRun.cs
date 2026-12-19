@@ -13,7 +13,7 @@ public sealed class ToolRun
     Process? process;
     Job? job;
     volatile bool running;
-    bool stopped;
+    volatile bool stopped;
 
     /// <summary>True while any process of the run lives (a launcher may hand off to a new process and exit).</summary>
     public bool Running => running;
@@ -51,11 +51,12 @@ public sealed class ToolRun
         p.OutputDataReceived += (_, e) => { if (e.Data != null) Output?.Invoke(e.Data); };
         p.ErrorDataReceived += (_, e) => { if (e.Data != null) Output?.Invoke(e.Data); };
         var j = new Job();
-        p.Exited += (_, _) =>
+        p.Exited += async (_, _) =>
         {
             // The launcher ended; the tool may still run in a process it started. Wait for the whole job.
-            while (!stopped && j.Active > 0) Thread.Sleep(500);
-            Thread.Sleep(300); // let the last lines arrive
+            // Task.Delay, not Thread.Sleep: a long-lived tool must not hold a ThreadPool thread.
+            while (!stopped && j.Active > 0) await Task.Delay(500);
+            await Task.Delay(300); // let the last lines arrive
             int code;
             try { code = p.ExitCode; } catch { code = -1; }
             running = false;

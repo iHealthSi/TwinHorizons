@@ -5,7 +5,9 @@ A model counts as used when any of these holds:
   * a row of any game table (setting.u, all TextAssets) holds the model's girl in a girl column and the model's id in
     a model, suit, skin, dress or spine column, or any table holds its bundle name (girl02_2da7001);
   * another bundle depends on its bundle (a UI prefab that holds it: ui_twelfthtower_prefab.u holds girl02_2da3009);
-  * its card prefab exists (l2dcard/girlNN_s<id>_prefab.u).
+  * its card prefab exists (l2dcard/girlNN_s<id>_prefab.u);
+  * a story script loads it (com.u: "load live2d <girl> <id>", or a call of a functions.txt helper such as
+    "call load_lielajin (2, ...)" that runs "load live2d 108 clothes"): main story, gacha and vow scenes.
 The client scripts find Spine models in the UI prefabs by name, so the dependency scan covers them. Everything else is
 "unused" [INFER: the C# side may load a model by a built name this scan cannot see].
 
@@ -20,7 +22,7 @@ import time
 
 import catalog
 
-VERSION = 2
+VERSION = 3
 GIRL_COL = re.compile(r"^(girlid|girl|girl_id|npcid|roleid|charid|heroid)$", re.I)
 MODEL_COL = re.compile(r"model|l2d|spine|2da|suit|skin|dress|cloth|body", re.I)
 NAMED_KINDS = {"Card", "Live2D card", "Dress-up skin", "Outfit", "Animated card", "Title animation", "Title screen",
@@ -74,6 +76,52 @@ def table_refs(setting_path):
     return refs, "\n".join(texts)
 
 
+STORY_BUNDLE = "com.u"
+
+
+def story_refs(roots):
+    """{girl id: {model ids}} that the story scripts of com.u load (main story, gacha, vow and event scenes)."""
+    import UnityPy
+    texts = []
+    for b in catalog.roots_of(roots):
+        p = os.path.join(b, STORY_BUNDLE)
+        if not os.path.isfile(p):
+            continue
+        try:
+            env = UnityPy.load(p)
+        except Exception:
+            continue
+        for o in env.objects:
+            if o.type.name == "TextAsset":
+                d = o.read()
+                sc = d.m_Script
+                raw = sc.encode("utf-8", "surrogateescape") if isinstance(sc, str) else bytes(sc)
+                texts.append((d.m_Name, raw.decode("utf-8", "replace")))
+    # helpers: function load_l2d_x(clothes, order, ...) ... load live2d 108 clothes as x ... end
+    helpers = {}
+    for name, t in texts:
+        for m in re.finditer(r"function\s+(\w+)\s*\(([^)]*)\)(.*?)\n\s*end\b", t, re.S):
+            args = [a.strip() for a in m.group(2).split(",")]
+            for ld in re.finditer(r"load live2d (\w+) (\w+)", m.group(3)):
+                g, c = ld.group(1), ld.group(2)
+                helpers.setdefault(m.group(1), []).append(
+                    (args.index(g) if g in args else g, args.index(c) if c in args else c))
+    refs = {}
+
+    def add(g, c):
+        if str(g).isdigit() and str(c).isdigit():
+            refs.setdefault(int(g), set()).add(int(c))
+    for _, t in texts:
+        for ld in re.finditer(r"load live2d (\d+) (\d+)", t):
+            add(ld.group(1), ld.group(2))
+        for c in re.finditer(r"call (\w+)\s*\(([^)]*)\)", t):
+            args = [a.strip() for a in c.group(2).split(",")]
+            for g, cl in helpers.get(c.group(1), ()):
+                add(args[g] if isinstance(g, int) and g < len(args) else g,
+                    args[cl] if isinstance(cl, int) and cl < len(args) else cl)
+    return refs
+
+
 def dependency_users(roots):
     """{dependency path ("2danimation/x.u", "l2d/girlNN/l2dX.u"): [bundles that depend on it]}."""
     import UnityPy
@@ -100,6 +148,8 @@ def dependency_users(roots):
 def unused(models, roots, setting_path):
     refs, text = table_refs(setting_path) if setting_path and os.path.isfile(setting_path) else ({}, "")
     users = dependency_users(roots)
+    for g, ids in story_refs(roots).items():
+        refs.setdefault(g, set()).update(ids)
     out = []
     for m in models:
         if m.get("kind") in NAMED_KINDS or m["key"].startswith("title/"):

@@ -23,6 +23,7 @@ import json
 import math
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -52,6 +53,8 @@ def find_playwright(node):
 
 def run(args, ensure_extracted):
     import l2d_viewer
+    if os.name != "nt" and threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))   # the viewer stops this export: run the finally blocks
     key = args.key
     spine = l2d_viewer.key_format(key) != "live2d"
     girl, suit = key.split("/")
@@ -145,6 +148,55 @@ def _live2d_prelude(args, key, mdir):
     return motion, period, applied, model3, rep
 
 
+STAGE_TIMEOUT = 30 * 60   # seconds for the render stage and for the encode stage
+GATES_TIMEOUT = 5 * 60
+
+
+def kill_tree(p):
+    """Stops a child and everything it started (node's browser, ffmpeg): on Windows kill() stops only the child."""
+    if p is None or p.poll() is not None:
+        return
+    pid = getattr(p, "pid", None)
+    if os.name == "nt":
+        if pid:
+            try:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True, timeout=30)
+            except (OSError, subprocess.SubprocessError):
+                pass
+    else:
+        # Not a new session plus killpg: that would also keep Ctrl+C in the viewer's console from reaching the
+        # children. SIGTERM lets node close its browser and export.py run its cleanup (see run); then SIGKILL.
+        try:
+            p.terminate()
+            p.wait(timeout=5)
+            return
+        except Exception:
+            pass
+    try:
+        p.kill()
+    except OSError:
+        pass
+
+
+def _kill(p):
+    if p is not None and p.poll() is None:
+        try:
+            kill_tree(p)
+            p.wait(timeout=30)
+        except Exception:
+            pass
+
+
+def _watch(p, flag, timeout):
+    def expire():
+        flag.append(True)
+        kill_tree(p)
+    t = threading.Timer(timeout, expire)
+    t.daemon = True
+    t.start()
+    return t
+
+
 def _render_encode(args, key, name, out, frames_dir, motion, period, frames, warmup, applied, model3, kind):
     import l2d_viewer
     # private server (same handler as the viewer)
@@ -152,8 +204,22 @@ def _render_encode(args, key, name, out, frames_dir, motion, period, frames, war
         pass
     H.args = args
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), H)
+    kids = []
+    try:
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return _stages(args, key, name, out, frames_dir, motion, period, frames, warmup, applied, model3, kind,
+                       srv, kids)
+    except Exception as e:
+        say("EXPORT FAIL %s: %s" % (type(e).__name__, e))
+        return 1
+    finally:
+        for k in kids:
+            _kill(k)
+        srv.shutdown()
+
+
+def _stages(args, key, name, out, frames_dir, motion, period, frames, warmup, applied, model3, kind, srv, kids):
     port = srv.server_address[1]
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
     say("SERVE http://127.0.0.1:%d" % port)
 
     job = {"url": "http://127.0.0.1:%d" % port, "base": "/models/%s/" % key, "model3": model3,
@@ -167,6 +233,9 @@ def _render_encode(args, key, name, out, frames_dir, motion, period, frames, war
     say("STAGE render")
     rp = subprocess.Popen([args.node, os.path.join(HERE, "render.mjs"), "--job", jf], text=True, encoding="utf-8",
                           errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    kids.append(rp)
+    rtimeout = []
+    rtimer = _watch(rp, rtimeout, STAGE_TIMEOUT)
     rlines = []
     for ln in rp.stdout:   # streamed: the page shows FRAME n/N while the frames are written
         ln = ln.rstrip("\n")
@@ -174,7 +243,10 @@ def _render_encode(args, key, name, out, frames_dir, motion, period, frames, war
         if ln.startswith(("MEASURE", "HIDE", "PERIOD", "RENDER", "FRAME")):
             say(ln)
     rp.wait()
-    srv.shutdown()
+    rtimer.cancel()
+    if rtimeout:
+        say("EXPORT FAIL render timed out after %d s" % STAGE_TIMEOUT)
+        return 1
     p = types.SimpleNamespace(returncode=rp.returncode, stdout="\n".join(rlines))
     if p.returncode or "RENDER OK" not in p.stdout:
         say(p.stdout[-2000:])
@@ -194,6 +266,9 @@ def _render_encode(args, key, name, out, frames_dir, motion, period, frames, war
     say("STAGE encode")
     ep = subprocess.Popen(enc[:1] + ["-progress", "pipe:1", "-nostats"] + enc[1:], text=True, encoding="utf-8",
                           errors="replace", stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    kids.append(ep)
+    etimeout = []
+    etimer = _watch(ep, etimeout, STAGE_TIMEOUT)
     err = []
     t = threading.Thread(target=lambda: err.append(ep.stderr.read()), daemon=True)
     t.start()
@@ -202,6 +277,10 @@ def _render_encode(args, key, name, out, frames_dir, motion, period, frames, war
             say("ENCODING %s/%d" % (ln.strip().split("=", 1)[1], frames))
     ep.wait()
     t.join()
+    etimer.cancel()
+    if etimeout:
+        say("EXPORT FAIL encode timed out after %d s" % STAGE_TIMEOUT)
+        return 1
     if ep.returncode or not os.path.isfile(webm):
         say("ENCODE FAIL " + "".join(err)[-800:])
         say("EXPORT FAIL encode")
@@ -210,10 +289,14 @@ def _render_encode(args, key, name, out, frames_dir, motion, period, frames, war
     say("ENCODE OK %s (%.1f MB)" % (webm, os.path.getsize(webm) / 1e6))
 
     say("STAGE gates")
-    g = subprocess.run([args.node, os.path.join(HERE, "gates.mjs"), "--frames", frames_dir, "--webm", webm,
+    try:
+        g = subprocess.run([args.node, os.path.join(HERE, "gates.mjs"), "--frames", frames_dir, "--webm", webm,
                         "--ffmpeg", args.ffmpeg, "--seam-max-diff", str(getattr(args, "seam_max_diff", 0) or 0)]
-                       + (["--opaque"] if kind.get("opaque") else []),
-                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+                           + (["--opaque"] if kind.get("opaque") else []),
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=GATES_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        say("EXPORT FAIL gates timed out after %d s" % GATES_TIMEOUT)
+        return 1
     try:
         gates = json.loads(g.stdout.strip().splitlines()[-1])
     except Exception:

@@ -1,0 +1,2 @@
+# The publisher and PC tools in tools/ (pack, unpack, save). Tested with cryptography 42 to 49.
+cryptography>=42

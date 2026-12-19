@@ -20,9 +20,9 @@ import struct
 SEED = 0x166920ED     # key of the byte swap that setting.u needs
 PREFIX = "assets/_game/settinggen/"
 TEXT_TABLES = ("girl/girlinfo.txt", "girl/spinesuit.txt", "girl/suit.txt", "live2d/action.txt",
-               "live2d/sequence.txt", "live2d/motions.txt", "live2d/look_at.txt")
+               "live2d/sequence.txt", "live2d/motions.txt", "live2d/look_at.txt", "live2d/ui_pos.txt")
 CARDS = "item/charactercard.txt"
-FORMAT = 1            # bump when the written files change
+FORMAT = 2            # bump when the written files change
 
 
 def swap(data):

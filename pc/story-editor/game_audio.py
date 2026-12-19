@@ -11,11 +11,15 @@ Classic client (Unity 5.4): a music prefab's AudioClip is an FSB5 file, kept as 
 
 Decoding: vgmstream-cli (Wwise Vorbis and FSB5) writes WAV; ffmpeg, when given, turns the WAV into Ogg Vorbis.
 """
+import collections
+import itertools
 import os
 import struct
 import subprocess
+import threading
 
 PLAY_ACTION = 0x0403                       # CAkActionPlay
+DECODE_TIMEOUT = 60                        # seconds for one vgmstream or ffmpeg run
 FOLLOW_TYPES = {2, 5, 6, 9, 10, 11, 12, 13}  # Sound, RanSeq, Switch, Layer, MusicSegment, MusicTrack, MusicSwitch, MusicRanSeq
 CONTAINER_TYPES = {5, 6, 9, 10, 12, 13}
 
@@ -50,7 +54,7 @@ def bank_sections(raw):
 def hirc_objects(hirc):
     """Body of the HIRC chunk -> {object id: (object type, body)}. Layout: u32 LE count, then count objects, each:
     u8 type, u32 LE size, u32 LE id, then (size - 4) body bytes. `body` is the bytes after the id. Stop early when
-    an object would run past the end of the data (keep the objects read before it)."""
+    an object has a size below 4 or would run past the end of the data (keep the objects read before it)."""
     out = {}
     if len(hirc) < 4:
         return out
@@ -63,7 +67,7 @@ def hirc_objects(hirc):
         typ = hirc[pos]
         size = struct.unpack("<I", hirc[pos + 1:pos + 5])[0]
         oid = struct.unpack("<I", hirc[pos + 5:pos + 9])[0]
-        if pos + 9 + (size - 4) > n:
+        if size < 4 or pos + 9 + (size - 4) > n:
             break
         body = hirc[pos + 9:pos + 9 + (size - 4)]
         out[oid] = (typ, body)
@@ -73,7 +77,8 @@ def hirc_objects(hirc):
 
 def bank_media(sections):
     """Media inside a bank -> {source id: wem bytes}. DIDX is a list of 12-byte records (u32 LE id, u32 LE offset,
-    u32 LE size); each record's bytes are DATA[offset:offset + size]. No DIDX or no DATA -> {}."""
+    u32 LE size); each record's bytes are DATA[offset:offset + size]. A record that runs past the end of DATA is
+    left out. No DIDX or no DATA -> {}."""
     didx = sections.get("DIDX")
     data = sections.get("DATA")
     if didx is None or data is None:
@@ -85,7 +90,8 @@ def bank_media(sections):
         sid = struct.unpack("<I", didx[pos:pos + 4])[0]
         offset = struct.unpack("<I", didx[pos + 4:pos + 8])[0]
         size = struct.unpack("<I", didx[pos + 8:pos + 12])[0]
-        out[sid] = data[offset:offset + size]
+        if offset + size <= len(data):
+            out[sid] = data[offset:offset + size]
         pos += 12
     return out
 
@@ -189,8 +195,12 @@ def event_sources(objs, event_id, media_ids=()):
 
 def read_string(raw, p):
     """Unity serialized string at offset p -> (text, next offset). i32 LE length n, n UTF-8 bytes; the next offset
-    is p + 4 + n rounded up to a multiple of 4."""
+    is p + 4 + n rounded up to a multiple of 4. A length below 0 or past the end of the data -> ValueError."""
+    if p < 0 or p + 4 > len(raw):
+        raise ValueError("string header at %d is outside the data (%d bytes)" % (p, len(raw)))
     n = struct.unpack("<i", raw[p:p + 4])[0]
+    if n < 0 or n > len(raw) - p - 4:
+        raise ValueError("string length %d at %d does not fit the data (%d bytes)" % (n, p, len(raw)))
     text = raw[p + 4:p + 4 + n].decode("utf-8")
     return text, (p + 4 + n + 3) & ~3
 
@@ -199,21 +209,25 @@ def audio_table(raw):
     """Raw data of settinggen/audio/audio.asset (a MonoBehaviour) -> {key: event name}, both str.
     Layout: 28 header bytes (game object, enabled, script), then the m_Name string, then the key array, then the
     value array. An array is an i32 LE count followed by that many strings (read_string). Pairs keys[i] with
-    values[i]; when the arrays differ in length, the extra items are ignored."""
+    values[i]; when the arrays differ in length, the extra items are ignored. A count below 0 or too big for the
+    data (a string takes at least 4 bytes) -> ValueError."""
+    def read_array(pos):
+        if pos + 4 > len(raw):
+            raise ValueError("array count at %d is outside the data (%d bytes)" % (pos, len(raw)))
+        count = struct.unpack("<i", raw[pos:pos + 4])[0]
+        pos += 4
+        if count < 0 or count > (len(raw) - pos) // 4:
+            raise ValueError("array count %d does not fit the data (%d bytes)" % (count, len(raw)))
+        items = []
+        for _ in range(count):
+            s, pos = read_string(raw, pos)
+            items.append(s)
+        return items, pos
+
     pos = 28
     _, pos = read_string(raw, pos)
-    keys = []
-    count = struct.unpack("<i", raw[pos:pos + 4])[0]
-    pos += 4
-    for _ in range(count):
-        s, pos = read_string(raw, pos)
-        keys.append(s)
-    values = []
-    count = struct.unpack("<i", raw[pos:pos + 4])[0]
-    pos += 4
-    for _ in range(count):
-        s, pos = read_string(raw, pos)
-        values.append(s)
+    keys, pos = read_array(pos)
+    values, pos = read_array(pos)
     out = {}
     for i in range(min(len(keys), len(values))):
         out[keys[i]] = values[i]
@@ -229,32 +243,67 @@ def bundle_assets(path):
     for o in env.objects:
         if o.type.name == "TextAsset":
             d = o.read()
-            s = d.m_Script
-            out[d.m_Name] = s.encode("utf-8", "surrogateescape") if isinstance(s, str) else bytes(s)
+            out[d.m_Name] = _script_bytes(d.m_Script)
     return out
+
+
+def _script_bytes(s):
+    return s.encode("utf-8", "surrogateescape") if isinstance(s, str) else bytes(s)
+
+
+def bundle_names(path):
+    """{asset name: path id} of every TextAsset in a Unity bundle file; the payload is not kept."""
+    import UnityPy
+    env = UnityPy.load(path)
+    out = {}
+    for o in env.objects:
+        if o.type.name == "TextAsset":
+            out[o.read().m_Name] = o.path_id
+    return out
+
+
+def bundle_asset(path, path_id):
+    """Bytes of one TextAsset of a Unity bundle file, found by its path id."""
+    import UnityPy
+    env = UnityPy.load(path)
+    for o in env.objects:
+        if o.path_id == path_id:
+            return _script_bytes(o.read().m_Script)
+    return None
 
 
 class AudioIndex:
     """Where the Wwise banks and streamed .wem files of a game data folder are.
 
     AudioIndex(data_dir, load_bundle=None): reads nothing yet. load_bundle(path) -> {asset name: bytes}; None means
-    bundle_assets.
+    the UnityPy readers bundle_names and bundle_asset (a name list, then one asset on demand).
     - Loose files: the files directly in <data_dir>/AutoAudio/Android whose names end in .bnk or .wem (not files in
       its subfolders). Listed on the first lookup, once.
-    - Bundles: every file whose name ends in .u anywhere under <data_dir>/wwisedata. They are read only when a lookup
-      finds nothing among the loose files: then every bundle not read yet is read with load_bundle, in sorted path
-      order, once each for the life of the index; their asset names are kept with their bytes.
+    - Bundles: every file whose name ends in .u anywhere under <data_dir>/wwisedata. They are scanned only when a
+      lookup finds nothing among the loose files: then every bundle not scanned yet is scanned, in sorted path
+      order, once each for the life of the index. Only the asset names and where they live are kept, never the
+      payload. A lookup that hits a bundle asset reads that one asset from its bundle; the last 16 payloads read are
+      kept (a custom load_bundle is called again for that bundle).
     - Names compare case-insensitively. Loose files win over bundle assets; among bundles the first in sorted path
       order wins. A missing folder is the same as an empty one.
+    - Safe to call from several threads.
     bank(name) -> bytes of "<name>.bnk", or None.
     wem(source_id) -> bytes of "<source_id>.wem" (source_id an int), or None."""
 
+    CACHE_MAX = 16
+
     def __init__(self, data_dir, load_bundle=None):
         self._data_dir = data_dir
-        self._load_bundle = load_bundle if load_bundle is not None else bundle_assets
+        if load_bundle is None:
+            self._scan, self._fetch = bundle_names, lambda path, name, key: bundle_asset(path, key)
+        else:
+            self._scan = lambda path: {n: n for n in load_bundle(path)}
+            self._fetch = lambda path, name, key: load_bundle(path).get(key)
+        self._lock = threading.RLock()
         self._loose = None            # lower-case name -> path (names only: the folder holds hundreds of MB)
-        self._bundles = {}            # lower-case asset name -> bytes
-        self._read = set()            # bundles read (or failed) already
+        self._where = {}              # lower-case asset name -> (bundle path, key of the asset in it)
+        self._cache = collections.OrderedDict()   # lower-case asset name -> bytes, least recently used first
+        self._read = set()            # bundles scanned (or failed) already
         self.errors = []              # "<bundle>: <error>" of bundles that could not be read
 
     def _list_loose(self):
@@ -283,26 +332,43 @@ class AudioIndex:
                 continue
             self._read.add(p)
             try:
-                assets = self._load_bundle(p)
+                names = self._scan(p)
             except Exception as e:                       # one broken bundle must not hide the others
                 self.errors.append("%s: %s" % (p, e))
                 continue
-            for name, data in assets.items():
-                key = name.lower()
-                if key not in self._bundles:
-                    self._bundles[key] = data
+            for name, key in names.items():
+                self._where.setdefault(name.lower(), (p, key))
+
+    def _bundle_get(self, want):
+        if want in self._cache:
+            self._cache.move_to_end(want)
+            return self._cache[want]
+        if want not in self._where:
+            self._load_bundles()
+        hit = self._where.get(want)
+        if hit is None:
+            return None
+        try:
+            data = self._fetch(hit[0], want, hit[1])
+        except Exception as e:
+            self.errors.append("%s: %s" % (hit[0], e))
+            return None
+        if data is not None:
+            self._cache[want] = data
+            while len(self._cache) > self.CACHE_MAX:
+                self._cache.popitem(last=False)
+        return data
 
     def _get(self, want):
-        p = self._list_loose().get(want)
-        if p:
-            try:
-                with open(p, "rb") as fh:
-                    return fh.read()
-            except OSError:
-                pass
-        if want not in self._bundles:
-            self._load_bundles()
-        return self._bundles.get(want)
+        with self._lock:
+            p = self._list_loose().get(want)
+            if p:
+                try:
+                    with open(p, "rb") as fh:
+                        return fh.read()
+                except OSError:
+                    pass
+            return self._bundle_get(want)
 
     def bank(self, name):
         return self._get("{}.bnk".format(name.lower()))
@@ -311,19 +377,25 @@ class AudioIndex:
         return self._get("{}.wem".format(source_id))
 
 
+_part_counter = itertools.count()
+
+
 def decode(src, out_base, vgmstream, ffmpeg=None, ext=".wem"):
     """Turns an audio file (bytes) into a file a browser plays and returns its path.
     vgmstream and ffmpeg are command prefixes: a str (one program) or a list of str (program and first arguments).
-    1. Write src to out_base + ext (the input). Make the folder of out_base when it is missing.
-    2. Run vgmstream + ["-o", out_base + ".part.wav", input].
-    3. With ffmpeg: run ffmpeg + ["-y", "-loglevel", "error", "-i", out_base + ".part.wav", "-c:a", "libvorbis",
-       "-q:a", "5", out_base + ".part.ogg"], delete the .part.wav, rename the .part.ogg to out_base + ".ogg" and return
-       that. Without ffmpeg: rename the .part.wav to out_base + ".wav" and return that.
+    1. Write src to a temporary input file that ends in ext. Make the folder of out_base when it is missing.
+    2. Run vgmstream + ["-o", <part>.wav, input].
+    3. With ffmpeg: run ffmpeg + ["-y", "-loglevel", "error", "-i", <part>.wav, "-c:a", "libvorbis", "-q:a", "5",
+       <part>.ogg], delete the part .wav, rename the part .ogg to out_base + ".ogg" and return that. Without ffmpeg:
+       rename the part .wav to out_base + ".wav" and return that.
+    <part> and the input are names that no other call shares: out_base + ".part-<pid>-<thread>-<counter>".
     The final name appears only when its file is complete (a reader that finds it never gets half a file).
     The input file is deleted in every case, also on error. A run that exits non-zero, or that leaves no output file
     -> RuntimeError whose message holds the last 500 characters of that run's stderr; then no .wav, .ogg or .part
-    file is left behind. Runs use subprocess.run with capture_output=True and no shell."""
-    input_path = out_base + ext
+    file is left behind. A run that takes more than 60 seconds is stopped -> RuntimeError. Runs use subprocess.run
+    with capture_output=True and no shell."""
+    tag = "%s.part-%d-%d-%d" % (out_base, os.getpid(), threading.get_ident(), next(_part_counter))
+    input_path = tag + ext
     folder = os.path.dirname(out_base)
     if folder:
         os.makedirs(folder, exist_ok=True)
@@ -333,14 +405,16 @@ def decode(src, out_base, vgmstream, ffmpeg=None, ext=".wem"):
 
     def run(cmd):
         try:
-            return subprocess.run(cmd, capture_output=True)
+            return subprocess.run(cmd, capture_output=True, timeout=DECODE_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("%s did not finish within %d seconds" % (cmd[0], DECODE_TIMEOUT))
         except OSError as e:                             # the program is missing or cannot start
             raise RuntimeError("%s: %s" % (cmd[0], e))
 
-    wav, ogg = out_base + ".part.wav", out_base + ".part.ogg"
+    wav, ogg = tag + ".wav", tag + ".ogg"
     outputs = (out_base + ".wav", out_base + ".ogg", wav, ogg)
     try:
-        for p in outputs:                                # an old output must not pass as this run's output
+        for p in outputs[:2]:                            # an old output must not pass as this run's output
             if os.path.exists(p):
                 os.remove(p)
         with open(input_path, "wb") as f:

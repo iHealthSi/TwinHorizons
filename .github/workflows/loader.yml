@@ -1,4 +1,5 @@
-# Builds the loader with a throwaway signing key and runs the tool tests. No secrets; the built APK is not kept.
+# Builds the loader with a throwaway signing key and runs the tool tests; on Windows, the PC tools' tests and the
+# toolset build. No secrets; the built APK is not kept. Tests that need game files skip themselves.
 name: loader
 
 on:
@@ -31,7 +32,7 @@ jobs:
           python-version: '3.12'
 
       - name: Python packages
-        run: python -m pip install --disable-pip-version-check cryptography
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
 
       - name: Android build-tools and platform
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;$BUILD_TOOLS" "platforms;$PLATFORM" > /dev/null
@@ -65,3 +66,36 @@ jobs:
 
       - name: Live2D viewer player tests
         run: node pc/l2d-viewer/test_spine_js.mjs
+
+  pc-tools:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Python packages
+        run: >
+          python -m pip install --disable-pip-version-check
+          -r requirements.txt -r pc/story-editor/requirements.txt -r pc/l2d-viewer/requirements.txt
+
+      - name: Story editor tests
+        run: for t in pc/story-editor/test_*.py; do echo "== $t"; python "$t" || exit 1; done
+
+      - name: Live2D viewer tests
+        run: for t in pc/l2d-viewer/test_*.py; do echo "== $t"; python "$t" || exit 1; done
+
+      - name: Toolset build
+        run: dotnet build pc/toolset/Toolset.csproj -c Release
