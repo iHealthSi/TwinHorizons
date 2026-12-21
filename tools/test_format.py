@@ -24,7 +24,9 @@ public class Drive { public static void main(String[] a) throws Exception {
       app.twinhorizons.loader.ReleaseFile f = app.twinhorizons.loader.ReleaseFile.read(in);
       int cur = Integer.parseInt(a[3]);
       long need = f.bytesNeeded(new File(a[2]), cur);
-      System.out.println(f.release + " " + f.sequence + " " + f.update + " " + need + " " + String.join(",", f.unpack(in, new File(a[2]), cur, null)));
+      long[] last = {-1, -1};
+      System.out.println(f.release + " " + f.sequence + " " + f.update + " " + need + " " + String.join(",", f.unpack(in, new File(a[2]), cur, (d, t) -> { last[0] = d; last[1] = t; })));
+      System.err.println(last[0] + " " + last[1]);
     } catch (IOException e) { System.out.println("REFUSED " + e.getMessage()); }
     return;
   }
@@ -147,9 +149,13 @@ def release_file_checks(t, jdk, classes):
     th_pack.write_pack(rel, ['c.thp', 'release.thp'], 't-2', 2, True, t / 'update.thpack')
     full = (t / 'full.thpack').read_bytes()
 
+    last = []  # the last (done, total) the progress callback got
+
     def unpack(path, folder, current):
-        return subprocess.run([jdk / 'java', '-cp', classes, 'Drive', 'unpack', path, folder, str(current)],
-                              capture_output=True, text=True, check=True).stdout.strip()
+        r = subprocess.run([jdk / 'java', '-cp', classes, 'Drive', 'unpack', path, folder, str(current)],
+                           capture_output=True, text=True, check=True)
+        last[:] = map(int, r.stderr.split())
+        return r.stdout.strip()
 
     def same(folder, names):
         return sorted(p.name for p in folder.iterdir()) == sorted(names) and all((folder / n).read_bytes() == content[n] for n in names)
@@ -157,11 +163,18 @@ def release_file_checks(t, jdk, classes):
     total = sum(len(d) for d in content.values())
     got = unpack(t / 'full.thpack', t / 'u1', 0)
     yield got == f't-2 2 false {total} a.thp,b.thp,c.thp,release.thp' and same(t / 'u1', content), 'full release file unpacks byte for byte: ' + got
+    yield last == [total, total], f'first open: progress ends at the full size: {last}'
+    (t / 'u1' / 'c.thp').write_bytes(b'changed')
+    got = unpack(t / 'full.thpack', t / 'u1', 3)
+    size = len(content['c.thp'])
+    yield last == [size, size] and got == f't-2 2 false {size} c.thp' and (t / 'u1' / 'c.thp').read_bytes() == content['c.thp'], \
+        f'one changed file: progress counts only its bytes: {last} {got}'
     got = unpack(t / 'full.thpack', t / 'u1', 2)
     yield got == 't-2 2 false 500 release.thp', 'opened again: only release.thp is written: ' + got
     (t / 'u1' / 'release.thp').write_bytes(b'newer')
     got = unpack(t / 'full.thpack', t / 'u1', 5)
     yield got == 't-2 2 false 0' and (t / 'u1' / 'release.thp').read_bytes() == b'newer', 'an older release file keeps the newer release.thp'
+    yield last == [0, 0], f'nothing to write: progress ends with (0, 0): {last}'
     got = unpack(t / 'update.thpack', t / 'u2', 0)
     yield got == 't-2 2 true 3500 c.thp,release.thp' and same(t / 'u2', ['c.thp', 'release.thp']), 'update file unpacks its files only: ' + got
     a = t / 'u1' / 'a.thp'
@@ -173,6 +186,8 @@ def release_file_checks(t, jdk, classes):
     got = unpack(t / 'full.thpack', t / 'u1', 2)
     yield got == f't-2 2 false 500 a.thp,release.thp' and a.read_bytes() == content['a.thp'] and (t / 'u1.verified').is_file(), \
         'a damaged file of the right size is written again (its SHA-256 is checked): ' + got
+    size = len(content['a.thp']) + 500
+    yield last == [size, size], f'a file found damaged by its SHA-256 is added to the total: {last}'
     before = (t / 'u1' / 'release.thp').read_bytes()
     (t / 'u1' / 'release.thp').write_bytes(b'old index')
     got = subprocess.run([jdk / 'java', '-cp', classes, 'Drive', 'refuse-index', t / 'full.thpack', t / 'u1'],

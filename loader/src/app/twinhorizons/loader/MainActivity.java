@@ -461,7 +461,7 @@ public final class MainActivity extends Activity {
         double seconds = (now - start) / 1000.0, rate = seconds > 2 ? done / seconds : 0;
         String left = rate > 0 ? " · about " + duration((total - done) / rate) + " left" : "";
         String line = String.format(Locale.US, "%s\n%.2f of %.2f GB%s", name, done / 1e9, total / 1e9, left);
-        runOnUiThread(() -> { bar.setProgress((int) (done * 1000 / Math.max(1, total))); progressText.setText(line); });
+        runOnUiThread(() -> { bar.setProgress(total == 0 ? 1000 : (int) (done * 1000 / total)); progressText.setText(line); });
     }
 
     private static String duration(double seconds) {

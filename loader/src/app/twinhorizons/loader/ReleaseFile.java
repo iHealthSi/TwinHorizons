@@ -119,7 +119,7 @@ public final class ReleaseFile {
         if (stale != null) for (File f : stale) f.delete();
         MessageDigest sha;
         try { sha = MessageDigest.getInstance("SHA-256"); } catch (NoSuchAlgorithmException e) { throw new IOException(e); }
-        long total = totalSize(), done = 0;
+        long total = bytesNeeded(dir, current), done = 0;
         byte[] buf = new byte[1 << 20];
         List<String> written = new ArrayList<>();
         File index = null;
@@ -127,10 +127,9 @@ public final class ReleaseFile {
             for (Entry e : entries) {
                 if (keeps(e, dir, current, true)) {
                     skipFully(in, e.size);
-                    done += e.size;
-                    if (progress != null) progress.bytes(done, total);
                     continue;
                 }
+                if (keeps(e, dir, current, false)) total += e.size;
                 File part = new File(dir, e.name + ".part");
                 sha.reset();
                 try (FileOutputStream out = new FileOutputStream(part)) {
@@ -154,6 +153,7 @@ public final class ReleaseFile {
                 written.add(e.name);
             }
             if (in.read() != -1) throw new IOException("The release file is damaged (extra bytes); download it again");
+            if (total == 0 && progress != null) progress.bytes(0, 0);
             if (index != null) {
                 if (check != null) check.check(index);
                 Files.move(index.toPath(), new File(dir, INDEX).toPath(), StandardCopyOption.ATOMIC_MOVE);
