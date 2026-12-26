@@ -2,6 +2,7 @@
 import { L2DModel } from "/web/runtime.js";
 import { SpineModel } from "/web/spine-model.js";
 import { RigModel } from "/web/rig-model.js";
+import { ClassicModel } from "/web/classic-model.js";
 import { SHAPES, DEFAULT_ASPECT } from "/web/screen.js";
 
 const $ = (s) => document.querySelector(s);
@@ -67,20 +68,22 @@ async function pollUsage() {
 }
 
 function badge(m) {
+  const poyi = m.poYi ? '<span class="badge poyi" title="Torn-clothes brush: tick the option and hold the pointer on her">Torn clothes</span>' : "";
+  if (m.customBase) return '<span class="badge custom">Custom</span>';
   // "Unused": nothing in the game loads it (usage.py: no table, prefab or card refers to it)
-  const spine = (m.format === "spine" ? '<span class="badge sp">Spine</span>' : m.format === "rig" ? '<span class="badge sp">Sprites</span>' : m.format === "image" ? '<span class="badge sp">Image</span>' : "") +
+  const spine = (m.format === "spine" ? '<span class="badge sp">Spine animation</span>' : m.format === "rig" ? '<span class="badge sp">Sprites</span>' : m.format === "image" ? '<span class="badge sp">Static image</span>' : "") +
     (m.unused ? '<span class="badge un" title="No game table, screen or card loads this model">Unused</span>' : "");
-  if (m.kind === "Live2D card") return '<span class="badge l2d">Live2D card</span>';
-  if (m.kind === "Animated card") return '<span class="badge l2d">Animated card</span>' + spine;
-  if (m.kind === "Dress-up skin") return '<span class="badge skin">Dress-up</span>' + spine;
-  return spine;
+  if (m.kind === "Live2D card") return '<span class="badge l2d">Live2D card</span>' + poyi;
+  if (m.kind === "Animated card") return '<span class="badge l2d">Animated card</span>' + spine + poyi;
+  if (m.kind === "Dress-up skin") return '<span class="badge skin">Dress-up</span>' + spine + poyi;
+  return spine + poyi;
 }
 
 // Sections (catalog.section_of): title screens, the original playable girls (girl01-girl99), custom girls (Neptune,
 // the Railgun collab), the other characters (girl101 and up) and props of event screens; each in catalog order.
 // A model sits in its group (m.group), which is its bundle folder unless the catalog files it elsewhere.
 const SECTIONS = [["title", "Title screens"], ["main", "Girls"], ["custom", "Custom girls"],
-                  ["other", "Other characters"], ["props", "Props and UI animations"]];
+                  ["other", "Other characters"], ["props", "Props and UI animations"], ["classic", "Classic client"]];
 
 function renderList() {
   const q = $("#search").value.trim().toLowerCase();
@@ -89,7 +92,7 @@ function renderList() {
   const sections = SECTIONS.map(([id, title]) => [title, state.catalog.girls.filter((g) => (g.section || "other") === id)]);
   for (const [title, girls] of sections) {
     const shown = girls.map((g) => [g, state.catalog.models.filter((m) => (m.group || m.girl) === g.girl &&
-      (!q || [m.key, m.name, m.outfit, m.girlName, m.card, m.kind, m.unused ? "unused" : ""].join(" ").toLowerCase().includes(q)))])
+      (!q || [m.key, m.name, m.outfit, m.girlName, m.card, m.kind, m.unused ? "unused" : "", m.poYi ? "torn clothes poyi" : ""].join(" ").toLowerCase().includes(q)))])
       .filter(([, ms]) => ms.length);
     if (!shown.length) continue;
     const h = document.createElement("div");
@@ -125,6 +128,7 @@ function esc(s) { return String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp
 
 // ------------------------------------------------------------------------------------------------ model
 async function openModel(key, keepLayers = false) {
+  const request = state.request = Symbol();
   state.key = key;
   location.hash = key;
   document.querySelectorAll(".m").forEach((e) => e.classList.toggle("on", e.dataset.key === key));
@@ -136,32 +140,41 @@ async function openModel(key, keepLayers = false) {
     r = await fetch("/api/model/" + key);
     info = await r.json();
   } catch (e) {                                        // the server stopped or restarted meanwhile: say so, never hang
-    if (state.key === key) $("#empty").textContent = "Could not load " + key + " (" + (e && e.message || e) + "). Pick it again.";
+    if (state.request === request) $("#empty").textContent = "Could not load " + key + " (" + (e && e.message || e) + "). Pick it again.";
     return;
   }
-  if (state.key !== key) return;                       // another model was picked meanwhile
+  if (state.request !== request) return;
   if (!r.ok) { $("#empty").textContent = "Error: " + info.error; return; }
   resize();
   // info.model3 is the composed model file: the game's files plus the model's applied patches (patching.py)
+  const release = (m) => { try { m.release(); } catch (e) { /* ignore */ } };
   let model;
   try {
     model = info.format === "rig" ? await RigModel.load(gl, info)
+      : info.format === "classic" ? await ClassicModel.load(gl, info)
       : info.format === "spine" || info.format === "title" ? await SpineModel.load(gl, info)
       : await L2DModel.load(gl, info.base, info.model3, "/shaders/");
+    if (state.request !== request) { release(model); return; }
     if (info.backdrop && model.loadBackdrop) await model.loadBackdrop(gl, info.backdrop);   // a skin's background
   } catch (e) {
-    if (state.key === key) $("#empty").textContent = "Error loading " + key + ": " + (e && e.message || e);
+    if (model) release(model);
+    if (state.request === request) $("#empty").textContent = "Error loading " + key + ": " + (e && e.message || e);
     return;
   }
   // a load that lost the race to a later pick, or the model it replaces, gives its GPU memory back
-  const release = (m) => { try { m.release(); } catch (e) { /* ignore */ } };
-  if (state.key !== key) { release(model); return; }
+  if (state.request !== request) { release(model); return; }
   if (state.model && state.model !== model) release(state.model);
   const keep = keepLayers && state.layers ? { hidden: state.userHidden, open: state.layerOpen } : null;
   state.model = model;
-  state.loadedFor = { key, model };
+  state.loadedFor = { key, model, request };
+  state.drawnFor = null;
   state.info = info;
   state.beh = info.behaviour;
+  const poYiReady = !!(state.beh.poYi && model.setPoYi && model.setPoYi(state.beh.poYi));
+  if (!poYiReady) state.beh.poYi = null;
+  document.body.classList.toggle("haspoyi", poYiReady);
+  $("#optPoYi").checked = false;
+  model.onPoYiDone = finishPoYi;
   if (!isSpine(model)) {
     // look-at parameters from the game table (x/y by name; range from the table, else the parameter range)
     const P = model.core.parameters;
@@ -194,10 +207,11 @@ async function openModel(key, keepLayers = false) {
   const bor = info.extract && info.extract.borrowed;
   const donor = bor && state.catalog.models.find((m) => m.key === bor.from);
   const borLine = bor ? ` · clips of ${esc(donor ? donor.name : bor.from)} (${esc(bor.from.split("/")[1])})` : "";
-  const spLine = info.still ? ` · still picture ${info.extract.width}x${info.extract.height}` : info.format === "rig" ? ` · Unity sprite rig (${info.extract.renderers} sprites, ${info.extract.animators} animators)` : info.spine ? ` · Spine ${esc(info.spine.spine)}` : "";
-  $("#info").innerHTML = `<h2>${esc(meta.name)}</h2><div>${esc(meta.girlName)} · ${meta.key}${meta.card ? " · card " + meta.card : ""}${meta.kind ? " · " + esc(meta.kind) : ""}${borLine}${spLine}</div>`;
+  const spLine = info.still ? ` · static image ${info.extract.width}x${info.extract.height}` : info.format === "rig" ? ` · Unity sprite rig (${info.extract.renderers} sprites, ${info.extract.animators} animators)` : info.format === "classic" ? ` · Cubism 2 model, ${info.extract.meshes} meshes` : info.spine ? ` · Spine animation ${esc(info.spine.spine)}` : "";
+  $("#info").innerHTML = `<h2>${esc(meta.name)}</h2><div>${esc(meta.girlName)} · ${meta.key}${meta.card ? " · card " + meta.card : ""}${meta.kind ? " · " + esc(meta.kind) : ""}${borLine}${spLine}${meta.customBase ? " · rig " + esc(meta.customBase) : ""}</div>`;
+  modeHint();
   $("#drivingRow").style.display = state.beh.idleR && state.beh.idleR.length ? "" : "none";
-  renderPatches((info.extract && info.extract.patches) || []);
+  renderPatches(meta.customBase ? [] : (info.extract && info.extract.patches) || []);
   renderClips();
   state.idleIdx = 0;
   state.cur = null;
@@ -231,6 +245,7 @@ function renderPatches(list) {
 }
 
 async function setPatch(id, on) {
+  if (!currentModel()) return;
   const key = state.key;
   document.querySelectorAll("#patchList input").forEach((i) => { i.disabled = true; });
   try {
@@ -310,6 +325,7 @@ function playSteps(steps, then) {
 
 function tickBehaviour() {
   if (!state.model || state.mode !== "game" || !state.cur || state.curLoop) return;
+  if (state.model.loading) { state.curStart = state.t; return; }     // a classic clip starts when its file is there
   if (state.t - state.curStart >= state.curDur - FADE) {
     const n = state.next;
     state.next = null;
@@ -324,6 +340,12 @@ function toModel(ev) {
   const x = v.x0 + ((ev.clientX - r.left) / r.width) * (v.x1 - v.x0);
   const y = v.y1 - ((ev.clientY - r.top) / r.height) * (v.y1 - v.y0);
   return { x, y };
+}
+
+// the torn-clothes mask is normalised by the screen width (x and y, measured from the bottom)
+function toWidthNorm(ev) {
+  const r = canvas.getBoundingClientRect();
+  return { x: (ev.clientX - r.left) / r.width, y: (r.bottom - ev.clientY) / r.width };
 }
 
 // a touch region in view units: a Spine skin's regions are in skeleton units (catalog.behaviour, spine=True), and its
@@ -350,6 +372,10 @@ function actionAt(p, kinds) {
 
 // region given as a drawable id (action.txt): hit when the point is inside one of its triangles
 function onDrawable(id, p) {
+  if (isSpine(state.model)) {                          // a classic model: the box of the mesh, as its client does
+    const b = drawableBox(id);
+    return !!b && p.x >= b[0] && p.x <= b[1] && p.y >= b[2] && p.y <= b[3];
+  }
   const d = state.model.core.drawables, i = state.model.drawableIds.indexOf(id);
   if (i < 0 || d.opacities[i] < 0.05) return false;
   const v = d.vertexPositions[i], t = d.indices[i];
@@ -364,7 +390,7 @@ function onDrawable(id, p) {
 }
 
 function drawableBox(id) {
-  const i = state.model.drawableIds.indexOf(id);
+  const i = (state.model.drawableIds || []).indexOf(id);
   return i < 0 ? null : drawableBoxAt(i);
 }
 
@@ -381,12 +407,20 @@ canvas.addEventListener("pointerdown", (ev) => {
   if (!state.model) return;
   canvas.setPointerCapture(ev.pointerId);
   if (ev.button === 1 || ev.button === 2) { state.pan = { x: ev.clientX, y: ev.clientY, v: { ...state.view } }; return; }
+  if (state.model.poYi && state.model.poYi.brush.active) {   // the brush takes the left button; no touch reactions
+    const q = toWidthNorm(ev);
+    state.model.poYi.brush.press(q.x, q.y);
+    state.pointer = { x0: ev.clientX, y0: ev.clientY, t0: state.t, p: toModel(ev), dragging: false, drag: null, poyi: true };
+    updateCursor(ev);
+    return;
+  }
   const p = toModel(ev);
   state.pointer = { x0: ev.clientX, y0: ev.clientY, t0: state.t, p, dragging: false, drag: actionAt(p, ["drag", "both"]) };
   updateLook(ev);
 });
 // finger cursor over a touch area that would react now (same test as a tap or a drag: driving, content level)
 function updateCursor(ev) {
+  if (state.model && state.model.poYi && state.model.poYi.brush.active) { canvas.style.cursor = "crosshair"; return; }
   const on = state.model && state.beh && state.mode === "game" && !state.pan &&
     (state.pointer?.dragging || actionAt(toModel(ev), ["pointer", "drag", "both"]));
   canvas.style.cursor = on ? "pointer" : "";
@@ -398,6 +432,11 @@ canvas.addEventListener("pointermove", (ev) => {
     const r = canvas.getBoundingClientRect(), v = state.pan.v;
     const dx = ((ev.clientX - state.pan.x) / r.width) * (v.x1 - v.x0), dy = ((ev.clientY - state.pan.y) / r.height) * (v.y1 - v.y0);
     state.view = { x0: v.x0 - dx, x1: v.x1 - dx, y0: v.y0 + dy, y1: v.y1 + dy };
+    return;
+  }
+  if (state.pointer?.poyi && state.model && state.model.poYi) {
+    const q = toWidthNorm(ev);
+    state.model.poYi.brush.point(q.x, q.y);
     return;
   }
   updateLook(ev);
@@ -433,6 +472,11 @@ canvas.addEventListener("pointermove", (ev) => {
 });
 canvas.addEventListener("pointerup", (ev) => {
   if (state.pan) { state.pan = null; return; }
+  if (state.pointer?.poyi) {
+    state.pointer = null;
+    if (state.model) { state.model.poYi?.brush.release(); state.model.look.on = $("#optLook").value === "always"; }
+    return;
+  }
   const P = state.pointer;
   state.pointer = null;
   if (state.model) state.model.look.on = $("#optLook").value === "always";
@@ -449,6 +493,12 @@ canvas.addEventListener("pointerup", (ev) => {
   if (state.busy) return;
   const a = actionAt(P.p, ["pointer", "both"]);
   if (a) playSteps(a.release.length ? a.release : a.dragRelease, null);
+});
+canvas.addEventListener("pointercancel", () => {
+  if (state.pan) { state.pan = null; return; }
+  if (state.pointer?.poyi && state.model && state.model.poYi) state.model.poYi.brush.release();
+  state.pointer = null;
+  if (state.model) state.model.look.on = $("#optLook").value === "always";
 });
 
 function updateLook(ev) {
@@ -634,18 +684,48 @@ function applyOptions() {
   stage.style.background = bg === "checker" ? "" : bg;
 }
 for (const id of ["#optPhysics", "#optScenery", "#optBg", "#optTitleBg", "#optTitleLogo", "#optTitleFx"]) $(id).onchange = applyOptions;
+$("#optPoYi").onchange = () => {
+  const m = state.model;
+  if (!m || !m.poYi) return;
+  if ($("#optPoYi").checked) {
+    m.startPoYi(canvas.width, canvas.height);
+    canvas.style.cursor = "crosshair";
+  } else {
+    m.stopPoYi();
+    canvas.style.cursor = "";
+  }
+  if (state.pointer?.poyi) state.pointer = null;
+};
 $("#optTitleBg").addEventListener("change", fitView);      // the frame of a title or card, or the model alone
 // screen shape of a title (screen.js): the login canvas keeps its height, its width follows the phone
 for (const [label, a] of SHAPES) $("#optAspect").add(new Option(label, String(a), a === DEFAULT_ASPECT, a === DEFAULT_ASPECT));
 $("#optAspect").onchange = () => { const m = state.model; if (hasAspect(m)) { m.setAspect(Number($("#optAspect").value)); fitView(); } };
 $("#optDriving").onchange = () => { state.idleIdx = 0; if (state.mode === "game") { state.next = null; startIdle(); } };
 $("#optScenery").addEventListener("change", fitView);
+function modeHint() {
+  const classic = state.model && state.model.format === "classic";
+  let h = state.mode === "game"
+    ? classic ? "Idle sequence from the classic client's tables. Tap the head, the face or a hand of a girl who has touch areas."
+      : "Idle sequence from the game tables. Tap the girl: head, hands, body, feet react. Stroke the head."
+    : classic ? "Pick a clip below; it loops." : "Pick a clip below; it loops. Physics and look-at still apply.";
+  if (state.beh && state.beh.poYi && state.mode === "game")
+    h += " Torn-clothes skin: tick the torn-clothes brush in Options and hold the pointer on her.";
+  $("#modehint").textContent = h;
+}
+
+// LimitPoYi: the hold has lasted PoYiTime -> EndPoYiTouch, then the PoYiAnimation; the idle sequence goes on after it
+function finishPoYi() {
+  if (!state.model) return;
+  $("#optPoYi").checked = false;
+  const clip = state.beh && state.beh.poYi && state.beh.poYi.animationClip;
+  if (clip && state.model.motions && state.model.motions[clip]) playClip(clip, false);
+  canvas.style.cursor = "";
+  modeHint();
+}
 document.querySelectorAll("#mode button").forEach((b) => b.onclick = () => {
   state.mode = b.dataset.m;
   document.querySelectorAll("#mode button").forEach((x) => x.classList.toggle("on", x === b));
-  $("#modehint").textContent = state.mode === "game"
-    ? "Idle sequence from the game tables. Tap the girl: head, hands, body, feet react. Stroke the head."
-    : "Pick a clip below; it loops. Physics and look-at still apply.";
+  modeHint();
   if (state.mode === "game") { state.next = null; startIdle(); }
   else if (state.cur) playClip(state.cur, true);
 });
@@ -664,7 +744,12 @@ function contentPng(scale = 1) {
   return c.toDataURL("image/png");
 }
 
+function currentModel() {
+  return state.model && state.loadedFor?.request === state.request && state.loadedFor.model === state.model;
+}
+
 $("#btnShot").onclick = () => {
+  if (!currentModel() || state.drawnFor !== state.key) return;
   const url = contentPng(1);
   if (!url) return;
   const a = document.createElement("a");
@@ -674,14 +759,12 @@ $("#btnZip").onclick = () => { if (state.key) location.href = "/api/zip/" + stat
 
 async function saveThumb(key, tries = 0) {
   // only for the model still on screen (a fast switch must not save model A's picture as model B's)
-  if (key !== state.key || !state.model || state.model !== state.loadedFor?.model || state.loadedFor.key !== key) return;
+  if (key !== state.key || !currentModel()) return;
   const m = state.catalog.models.find((x) => x.key === key);
   if (!m) return;
   // the canvas keeps its last frame: a hidden window draws nothing, so that frame may still be the previous model.
   // Save only from a frame of this model; every open saves the thumbnail again, so an old wrong one heals.
   if (state.drawnFor !== key || document.hidden) { if (tries < 20) setTimeout(() => saveThumb(key, tries + 1), 1000); return; }
-  const c = document.createElement("canvas"), size = 96, f = state.fit;
-  // head-and-shoulders crop: top 45 % of the fitted box
   const url = contentPng(0.25);
   if (!url) return;
   const r = await fetch("/api/thumb/" + state.key, { method: "POST", headers: { "X-TH-GUI": "1" }, body: url });
@@ -689,7 +772,7 @@ async function saveThumb(key, tries = 0) {
 }
 
 $("#btnExport").onclick = async () => {
-  if (!state.key) return;
+  if (!currentModel()) return;
   const box = $("#job"), btn = $("#btnExport");
   const setBar = (pct, stage, sub, wait) => {
     $("#jstage").textContent = stage; $("#jpct").textContent = wait ? "" : Math.round(pct) + "%";

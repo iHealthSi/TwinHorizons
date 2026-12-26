@@ -205,7 +205,7 @@ class Audio(ClassicCase):
 
 
 def game_args(**kw):
-    a = dict(game=None, data=None, work=None, lang=None, official=None, source=None, archive=None, stage_calls=None,
+    a = dict(game=None, data=None, work=None, lang=None, official=None, source=None, archive=None, stage_calls=None, stage_texts=None,
              classic=None, vgmstream=None, ffmpeg=None, l2d_viewer=None, l2d_cache=None)
     a.update(kw)
     return argparse.Namespace(**a)
@@ -233,7 +233,7 @@ class GameFolder(ClassicCase):
         self.add_apk()
         pc = os.path.join(self.game, "extra", "pc")
         os.makedirs(os.path.join(pc, "official"))
-        for f in (os.path.join(pc, "official", "lang.u"), os.path.join(pc, "stage-calls.json")):
+        for f in (os.path.join(pc, "official", "lang.u"), os.path.join(pc, "stage-calls.json"), os.path.join(pc, "stage-texts.json")):
             open(f, "wb").close()
         write_json(os.path.join(self.game, "extra", "classic", "text.json"), TEXT)
         se.configure(game_args(game=self.game, work=os.path.join(self.dir, "w")))
@@ -241,6 +241,7 @@ class GameFolder(ClassicCase):
         self.assertEqual(se.CFG["source"], os.path.abspath(os.path.join(self.game, "game.apk")) + "::assets/_lang_bundle.bin")
         self.assertEqual(se.CFG["official"], [os.path.abspath(os.path.join(pc, "official", "lang.u"))])
         self.assertEqual(se.CFG["calls"], os.path.abspath(os.path.join(pc, "stage-calls.json")))
+        self.assertEqual(se.CFG["written"], os.path.abspath(os.path.join(pc, "stage-texts.json")))
         self.assertEqual(se.CFG["classic"], os.path.join(self.game, "extra", "classic", "text.json"))
         self.assertEqual(se.WORK, os.path.abspath(os.path.join(self.dir, "w")))
 
@@ -256,6 +257,7 @@ class GameFolder(ClassicCase):
         se.configure(game_args(game=self.game))
         self.assertEqual(se.CFG["official"], [])
         self.assertIsNone(se.CFG["calls"])
+        self.assertIsNone(se.CFG["written"])
         self.assertIsNone(se.CFG["classic"])
         self.assertIsNone(se.CFG["source"])
 

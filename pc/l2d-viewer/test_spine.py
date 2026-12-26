@@ -145,6 +145,16 @@ class RealData(unittest.TestCase):
         with self.assertRaises(unity_spine.NotSpine):
             unity_spine.extract(os.path.join(DATA, "2danimation", "girl03_2da3022.u"), os.path.join(self.out, "x"))
 
+    def test_poyi_extra_page(self):
+        """A torn-clothes skin's other picture is in the bundle but is not an atlas page."""
+        import unity_spine
+        out = os.path.join(self.out, "poyi")
+        rep = unity_spine.extract(os.path.join(DATA, "2danimation", "girl10_2da7001.u"), out,
+                                  extra_pages=["girl10_2da7001_1.png"])
+        self.assertEqual(rep["extraPages"], ["girl10_2da7001_1.png"])
+        self.assertNotIn("girl10_2da7001_1.png", rep["pages"])
+        self.assertTrue(os.path.isfile(os.path.join(out, "girl10_2da7001_1.png")))
+
     def test_title_scene(self):
         rep = spine_catalog.extract_title(DATA, "snow", self.out)
         sc = rep["scene"]

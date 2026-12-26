@@ -7,8 +7,63 @@ import { CubismMatrix44 } from "/fw/math/cubismmatrix44.js";
 import { CubismMotion } from "/fw/motion/cubismmotion.js";
 import { Renderer as ImageRenderer, loadTexture as loadImage } from "/web/spine.js";
 import { ParticleScene } from "/web/particles.js";
+import { PoYiBrush } from "/web/poyi.js";
+import { CubismShader_WebGL, CubismShaderManager_WebGL } from "/fw/rendering/cubismshader_webgl.js";
 
 const QUAD_UV = new Float32Array([0, 1, 0, 0, 1, 0, 1, 1]), QUAD_IDX = new Uint16Array([0, 1, 2, 2, 3, 0]);
+
+// ---------------------------------------------------------------- the torn-clothes brush (PoYi)
+// The game's touch shader shows the outfit's other picture through a screen-space mask. The framework's
+// premultiplied fragment shaders get the same mix; three more uniforms name the mask and the other page.
+const POYI_FRAGMENTS = new Set(["fragshadersrcpremultipliedalpha.frag", "fragshadersrcmaskpremultipliedalpha.frag",
+  "fragshadersrcmaskinvertedpremultipliedalpha.frag", "fragshadersrcpremultipliedalphablend.frag"]);
+const POYI_DECLS = "\nuniform float u_touchAble;\nuniform sampler2D s_touchMask;\nuniform sampler2D s_touchReplace;\nuniform vec2 u_touchScreen;\n";
+const POYI_MIX = "\n  if (u_touchAble > 0.5) {\n    vec4 touchOther = texture2D(s_touchReplace, v_texCoord);\n    float touchMask = texture2D(s_touchMask, gl_FragCoord.xy / u_touchScreen).r;\n    texColor = mix(touchOther, texColor, touchMask);\n  }\n";
+
+function patchPoYiShader(src, url) {
+  if (!POYI_FRAGMENTS.has(url.split("/").pop())) return src;
+  const sample = /vec4\s+texColor\s*=\s*texture2D\(s_texture0,\s*v_texCoord\);/;
+  if (!sample.test(src) || src.includes("u_touchAble")) return src;
+  return src.replace(/void\s+main\s*\(\s*\)/, POYI_DECLS + "\nvoid main()")
+            .replace(sample, (s) => s + POYI_MIX);
+}
+
+const poYiShaderInstalled = new WeakSet();
+function installPoYiShaders(gl) {
+  const shader = CubismShaderManager_WebGL.getInstance().getShader(gl);
+  if (!shader || poYiShaderInstalled.has(shader)) return;
+  poYiShaderInstalled.add(shader);
+  const load = shader.loadShader.bind(shader);
+  shader.loadShader = async (url) => patchPoYiShader(await load(url), url);
+}
+
+// After the framework has picked and bound a program for a drawable, bind the two extra textures and set the
+// switch. The framework's own texture units (0 the main page, 1 the clipping mask, 2 the blend target) stay.
+const poYiUniforms = new WeakMap();
+function poYiLocations(gl, program) {
+  let u = poYiUniforms.get(program);
+  if (!u) {
+    u = { able: gl.getUniformLocation(program, "u_touchAble"), screen: gl.getUniformLocation(program, "u_touchScreen"),
+          mask: gl.getUniformLocation(program, "s_touchMask"), replace: gl.getUniformLocation(program, "s_touchReplace") };
+    poYiUniforms.set(program, u);
+  }
+  return u;
+}
+const frameworkSetupShader = CubismShader_WebGL.prototype.setupShaderProgramForDrawable;
+CubismShader_WebGL.prototype.setupShaderProgramForDrawable = function (renderer, model, index) {
+  frameworkSetupShader.call(this, renderer, model, index);
+  const gl = this.gl, prog = gl.getParameter(gl.CURRENT_PROGRAM);
+  if (!prog) return;
+  const u = poYiLocations(gl, prog);
+  if (!u.able) return;
+  const po = renderer._poYi, on = !!(po && po.brush.visible);
+  gl.uniform1f(u.able, on ? 1 : 0);
+  if (!on) return;
+  gl.uniform2f(u.screen, gl.drawingBufferWidth, gl.drawingBufferHeight);
+  gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, po.brush.tex); gl.uniform1i(u.mask, 3);
+  gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, po.replaceTex); gl.uniform1i(u.replace, 4);
+  gl.activeTexture(gl.TEXTURE0);
+};
 
 let started = false;
 export function startFramework() {
@@ -66,6 +121,8 @@ export class L2DModel extends CubismUserModel {
     this.current = null;
     this.queue = null;
     this.time = 0;
+    this.poYi = null;        // torn-clothes brush: { ...catalog.po_yi info, replaceTex, brush }
+    this.onPoYiDone = null;
   }
 
   static async load(gl, base, model3Name, shaderPath) {
@@ -109,6 +166,7 @@ export class L2DModel extends CubismUserModel {
     if (typeof r.setClippingMaskBufferSize === "function") r.setClippingMaskBufferSize(2048);
     r.startUp(gl);
     r.setIsPremultipliedAlpha(true);
+    installPoYiShaders(gl);
     r.loadShaders(shaderPath);
     const textures = await Promise.all(refs.Textures.map((t) => loadTexture(gl, m.base + t)));
     textures.forEach((t, i) => r.bindTexture(i, t));
@@ -150,6 +208,25 @@ export class L2DModel extends CubismUserModel {
     m.setInitialized(true);
     return m;
   }
+
+  // The torn-clothes brush of a dress-up skin (girl/spinesuit.txt's PoYiId rows). The other picture is one of the
+  // model's texture pages (l2d: a page of FileReferences.Textures; this is the page named by ReplaceTex).
+  setPoYi(info) {
+    if (!info || !this.textures) return false;
+    const file = String(info.replace || "").split("/").pop().toLowerCase();
+    const refs = this.setting.FileReferences.Textures || [];
+    const i = refs.findIndex((t) => String(t).split("/").pop().toLowerCase() === file);
+    if (i < 0 || !this.textures[i]) return false;
+    const brush = new PoYiBrush(this.gl, info);
+    this.poYi = { ...info, replaceTex: this.textures[i], brush };
+    return true;
+  }
+  startPoYi(screenW, screenH) {
+    if (!this.poYi) return false;
+    this.poYi.brush.begin(screenW, screenH);
+    return true;
+  }
+  stopPoYi() { if (this.poYi) this.poYi.brush.stop(); }
 
   // Guard. A moc3 left scrambled (the game's CubismMoc.encrypt; unity_l2d.py unscrambles it) carries triangle
   // indices past a drawable's vertex list and UVs outside the atlas. WebGL refuses such a draw ("vertex buffer is
@@ -293,6 +370,7 @@ export class L2DModel extends CubismUserModel {
       const op = this.core.drawables.opacities;
       for (const i of this.hidden) op[i] = 0;
     }
+    if (this.poYi && this.poYi.brush.update(dt) && this.onPoYiDone) this.onPoYiDone();
   }
 
   applyPartStart() {
@@ -385,6 +463,7 @@ export class L2DModel extends CubismUserModel {
       if (bd.particles) bd.particles.release(gl);
       this.backdrop = null;
     }
+    if (this.poYi) { this.poYi.brush.releaseTexture(); this.poYi = null; }
     super.release();
   }
 
@@ -398,6 +477,7 @@ export class L2DModel extends CubismUserModel {
     const r = this.getRenderer();
     r.setMvpMatrix(m);
     r.setRenderState(fbo, [0, 0, width, height]);
+    r._poYi = this.poYi ? { brush: this.poYi.brush, replaceTex: this.poYi.replaceTex } : null;
     r.drawModel(this.shaderPath);
     this.drawBackdrop(view, width, height, fbo, "front");
   }

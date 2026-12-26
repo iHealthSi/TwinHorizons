@@ -79,7 +79,9 @@ def run(args, ensure_extracted):
             return 2
 
     try:
-        mdir = ensure_extracted(args, key)
+        variant = l2d_viewer.catalog.custom_variant(l2d_viewer.bundle_roots(args), args.cache, key)
+        source = variant["customBase"] if variant else key
+        mdir = ensure_extracted(args, source)
     except FileNotFoundError as e:                       # unknown key: keep the last-line contract
         say("EXPORT FAIL %s" % e)
         return 2
@@ -105,7 +107,7 @@ def run(args, ensure_extracted):
             scene["aspect"] = args.aspect
         say("PATCHES none (Spine)")
     else:
-        r = _live2d_prelude(args, key, mdir)
+        r = _live2d_prelude(args, source, mdir)  # resolve idle on the base, serve the variant below
         if isinstance(r, int):
             return r
         motion, period, applied, model3, rep = r

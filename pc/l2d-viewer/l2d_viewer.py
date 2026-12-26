@@ -37,6 +37,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import catalog  # noqa: E402
+import classic  # noqa: E402
 import game_data  # noqa: E402
 import patching  # noqa: E402
 
@@ -66,6 +67,9 @@ def add_common(ap):
     ap.add_argument("--apk-bundles", default=None, help="where those models go (default <cache>/bundles-apk)")
     ap.add_argument("--cards", default=None,
                     help="card table JSON (default <game>/extra/pc/cards.json), optional: card and outfit names")
+    ap.add_argument("--classic", default=None,
+                    help="the classic client's APK (default $TH_CLASSIC, else an .apk in <game>/extra/classic), optional: "
+                         "its Live2D models (needs the .NET SDK 10)")
     ap.add_argument("--cache", default=DEFAULTS["cache"], help="where tables, extracted models and exports go")
     ap.add_argument("--tables", default=None,
                     help="folder of plain-text game tables (default: <cache>/tables, written from --data and --cards)")
@@ -169,13 +173,16 @@ def model_keys(args):
     import spine_catalog
     return ([g + "/" + s for g, s, _ in catalog.scan(bundle_roots(args))]
             + [g + "/" + s for g, s, _ in spine_catalog.scan(bundle_roots(args), args.cache)]
-            + ["title/" + n for n in spine_catalog.TITLES])
+            + ["title/" + n for n in spine_catalog.TITLES] + classic.keys(args))
 
 
 def key_format(key):
-    """live2d, spine, title, rig (a Unity sprite rig, unity_rig.py) or image (a still picture, oath_stars.py)."""
+    """live2d, spine, title, rig (a Unity sprite rig, unity_rig.py), image (a still picture, oath_stars.py) or classic
+    (a Cubism 2 model of the classic client, classic.py)."""
     import oath_stars
     import spine_catalog
+    if classic.is_key(key):
+        return "classic"
     if oath_stars.is_key(key):
         return "image"
     if spine_catalog.is_rig_key(key):
@@ -246,6 +253,8 @@ def is_current(args, key, choices=None):
     patches applied (patching.in_sync)."""
     out = model_dir(args, key)
     fmt = key_format(key)
+    if fmt == "classic":
+        return classic.current(args, out)
     if fmt == "image":
         import oath_stars
         return oath_stars.current(out)
@@ -402,14 +411,17 @@ def ensure_spine(args, key, fmt, force=False):
     import spine_catalog
     import unity_spine
     out = model_dir(args, key)
-    if fmt == "image":
+    if fmt in ("image", "classic"):
         import oath_stars
         with _extract_lock, _cache_lock(out):
-            if force or not oath_stars.current(out):
+            if force or not (classic.current(args, out) if fmt == "classic" else oath_stars.current(out)):
                 tmp = out + ".tmp"
                 shutil.rmtree(tmp, ignore_errors=True)
                 try:
-                    oath_stars.extract(bundle_roots(args), key, tmp)
+                    if fmt == "classic":
+                        classic.extract(args, key, tmp)
+                    else:
+                        oath_stars.extract(bundle_roots(args), key, tmp)
                 except BaseException:
                     shutil.rmtree(tmp, ignore_errors=True)
                     raise
@@ -449,12 +461,19 @@ def ensure_spine(args, key, fmt, force=False):
     bundle = spine_catalog.bundle_path(bundle_roots(args), key)
     if not bundle:
         raise FileNotFoundError("no Spine bundle %s in %s" % (key, bundle_roots(args)))
+    # a torn-clothes skin keeps its other picture in the bundle, but no atlas page names it
+    extra = ()
+    tables = getattr(args, "tables", None)
+    if tables:
+        py = catalog.po_yi(tables).get(key)
+        if py and py.get("replace"):
+            extra = (py["replace"],)
     with _extract_lock, _cache_lock(out):
         if force or not spine_current(out, bundle):
             tmp = out + ".tmp"
             shutil.rmtree(tmp, ignore_errors=True)
             try:
-                unity_spine.extract(bundle, tmp)
+                unity_spine.extract(bundle, tmp, extra)
             except BaseException:
                 shutil.rmtree(tmp, ignore_errors=True)
                 raise
@@ -497,6 +516,8 @@ def spine_payload(args, key, d):
     """GET /api/model of a Spine model or a title screen: the files the page's Spine player loads. A title names
     the Spine model of its girls (base, skeleton, atlas) and its pictures."""
     rep = load_json(os.path.join(d, "extract.json"))
+    if rep.get("type") == "classic":
+        return classic.payload(args, key, d)
     if rep.get("type") == "rig":              # a Unity sprite rig: web/rig-model.js loads rig.json
         out = {"key": key, "format": "rig", "still": bool(rep.get("still")), "base": "/models/" + key + "/",
                "extract": rep,
@@ -531,6 +552,8 @@ def spine_payload(args, key, d):
         tb = catalog.behaviour(key, {"motions": names}, None, args.tables, spine=True)
         if tb["actions"]:
             beh = tb
+        if tb.get("poYi"):
+            beh["poYi"] = tb["poYi"]
     out = {"key": key, "format": "spine", "base": "/models/" + key + "/", "spine": rep, "extract": rep,
            "behaviour": beh}
     if os.path.isfile(os.path.join(d, "card.json")):          # an animated card or a skin: its background and place
@@ -555,7 +578,7 @@ def model_payload(args, key, d):
         return spine_payload(args, key, d)
     rep = patching.model_record(d)
     rep.setdefault("patches", [])
-    anim = json.load(open(os.path.join(d, "animator.json"), encoding="utf-8"))
+    anim = load_json(os.path.join(d, "animator.json"))
     out = {"key": key, "base": "/models/" + key + "/", "model3": rep["model3"], "extract": rep, "animator": anim,
            "behaviour": catalog.behaviour(key, rep, anim, args.tables)}
     if os.path.isfile(os.path.join(d, "backdrop.json")):     # a skin's background (ensure_backdrop), model units
@@ -566,6 +589,15 @@ def model_payload(args, key, d):
             scene["particlesUrl"] = "/models/" + key + "/" + scene["particles"]
         out["backdrop"] = scene
     return out
+
+
+def custom_file(args, variant, rel):
+    """Only texture pages can come from the local outfit, never scripts, clips or rig data."""
+    if variant and catalog.TEXTURE.fullmatch(rel):
+        p = Handler.inside(os.path.join(args.cache, "custom"), variant["key"] + "/" + rel)
+        if p and os.path.isfile(p):
+            return p
+    return None
 
 
 def busy_job(handler):
@@ -773,18 +805,35 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/runtime":
                 return self.send_json(200, {"help": runtime_help(a.core, a.framework)})
             if path == "/api/catalog":
-                return self.send_json(200, catalog.build(bundle_roots(a), a.cache, a.tables))
+                return self.send_json(200, catalog.build(bundle_roots(a), a.cache, a.tables, classic.catalog_rows(a)))
             if path.startswith("/api/model/"):
                 key = path[len("/api/model/"):].strip("/")
                 if not catalog.valid_key(key):
                     return self.send_json(400, {"error": "bad model key"})
-                d = ensure_extracted(a, key, force="force" in q)
-                return self.send_json(200, model_payload(a, key, d))
+                variant = catalog.custom_variant(bundle_roots(a), a.cache, key)
+                source = variant["customBase"] if variant else key
+                d = ensure_extracted(a, source, force="force" in q)
+                payload = model_payload(a, source, d)
+                if variant:
+                    if not any(custom_file(a, variant, t) for t in payload["extract"]["textures"]):
+                        return self.send_json(400, {"error": "No custom texture matches this rig"})
+                    payload.update(key=key, base="/models/" + key + "/", customBase=source)
+                return self.send_json(200, payload)
             if path == "/api/patches":
                 return self.send_json(200, {"patches": [p.summary() for p in patching.all_patches()],
                                             "errors": patching.discovery_errors()})
             if path.startswith("/models/"):
-                p = self.inside(os.path.join(a.cache, "models"), path[len("/models/"):])
+                rel = path[len("/models/"):]
+                parts = rel.split("/", 2)
+                if len(parts) == 3:
+                    variant = catalog.custom_variant(bundle_roots(a), a.cache, parts[0] + "/" + parts[1])
+                    if variant:
+                        page = custom_file(a, variant, parts[2])
+                        if page:
+                            return self.send_file(page)
+                        rel = variant["customBase"] + "/" + parts[2]
+                    classic.ensure_clip(a, parts[0] + "/" + parts[1], parts[2])
+                p = self.inside(os.path.join(a.cache, "models"), rel)
                 return self.send_file(p) if p else self.send_json(403, {"error": "outside"})
             if path.startswith("/api/thumb/"):
                 key = path[len("/api/thumb/"):].strip("/")
@@ -798,13 +847,15 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(400, {"error": "bad model key"})
                 import io
                 import zipfile
-                d = ensure_extracted(a, key)
+                variant = catalog.custom_variant(bundle_roots(a), a.cache, key)
+                d = ensure_extracted(a, variant["customBase"] if variant else key)
                 buf = io.BytesIO()
                 with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
                     for root, _, files in os.walk(d):
                         for fn in files:
                             full = os.path.join(root, fn)
-                            z.write(full, os.path.join(key.replace("/", "-"), os.path.relpath(full, d)))
+                            rel = os.path.relpath(full, d).replace("\\", "/")
+                            z.write(custom_file(a, variant, rel) or full, os.path.join(key.replace("/", "-"), rel))
                 data = buf.getvalue()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/zip")
@@ -976,7 +1027,7 @@ def cmd_serve(args):
 
 
 def cmd_list(args):
-    cat = catalog.build(bundle_roots(args), args.cache, args.tables)
+    cat = catalog.build(bundle_roots(args), args.cache, args.tables, classic.catalog_rows(args))
     rows = cat["models"]
     if args.girl:
         g = args.girl if args.girl.startswith("girl") else "girl%02d" % int(args.girl)
@@ -1020,7 +1071,9 @@ def cmd_extract(args):
     if key_format(args.key) != "live2d":
         rep = load_json(os.path.join(d, "extract.json"))
         what = ("Spine %s, %d animations, %d pages, %d warnings" % (rep["spine"], len(rep["animations"]), len(rep["pages"]),
-                len(rep["warnings"]))) if rep.get("type") == "spine" else "title screen pictures"
+                len(rep["warnings"]))) if rep.get("type") == "spine" else (
+                    "classic model, %d clips, %d meshes" % (len(rep["clips"]), rep["meshes"])
+                    if rep.get("type") == "classic" else "title screen pictures")
         print("EXTRACT OK %s -> %s (%s)" % (args.key, d, what))
         return 0
     rep = patching.model_record(d)

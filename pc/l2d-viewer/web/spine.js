@@ -1102,6 +1102,10 @@ void main() {
 const FRAG = `#version 300 es
 precision highp float;
 uniform sampler2D uTex;
+uniform sampler2D uTouchMask;
+uniform sampler2D uTouchReplace;
+uniform vec2 uScreen;
+uniform float uTouch;
 uniform vec4 uLight;
 uniform vec4 uDark;
 uniform int uFlags;
@@ -1109,7 +1113,13 @@ in vec2 vUv;
 in vec4 vLight;
 out vec4 outColor;
 void main() {
-  vec4 t = texture(uTex, vUv), light = uLight * vLight;
+  vec4 t = texture(uTex, vUv);
+  if (uTouch > 0.5) {
+    vec4 other = texture(uTouchReplace, vUv);
+    float m = texture(uTouchMask, gl_FragCoord.xy / uScreen).r;
+    t = mix(other, t, m);
+  }
+  vec4 light = uLight * vLight;
   bool pma = (uFlags & 1) != 0;
   if ((uFlags & 2) != 0) {
     vec3 c = pma ? (t.a > 0.0 ? t.rgb / t.a : vec3(0.0)) : t.rgb;
@@ -1178,7 +1188,7 @@ export class Renderer {
     if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error("program: " + gl.getProgramInfoLog(prog));
     this.prog = prog;
     this.u = {};
-    for (const n of ["uScale", "uOff", "uTex", "uLight", "uDark", "uFlags"]) this.u[n] = gl.getUniformLocation(prog, n);
+    for (const n of ["uScale", "uOff", "uTex", "uLight", "uDark", "uFlags", "uTouch", "uTouchMask", "uTouchReplace", "uScreen"]) this.u[n] = gl.getUniformLocation(prog, n);
     this.vao = gl.createVertexArray();
     this.vbo = gl.createBuffer();
     this.ibo = gl.createBuffer();
@@ -1220,9 +1230,23 @@ export class Renderer {
     const sx = 2 / (view.x1 - view.x0), sy = 2 / (view.y1 - view.y0);
     gl.uniform2f(this.u.uScale, sx, sy);
     gl.uniform2f(this.u.uOff, -1 - view.x0 * sx, -1 - view.y0 * sy);
+    gl.uniform2f(this.u.uScreen, w, h);
+    gl.uniform1f(this.u.uTouch, 0);
     gl.activeTexture(gl.TEXTURE0);
     gl.uniform1i(this.u.uTex, 0);
   }
+
+  // torn-clothes brush: the mask (screen pixels) and the outfit's other picture (vUv), for the slot draws only
+  setTouch(maskTex, replaceTex) {
+    const gl = this.gl;
+    gl.useProgram(this.prog);
+    gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, maskTex); gl.uniform1i(this.u.uTouchMask, 3);
+    gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, replaceTex); gl.uniform1i(this.u.uTouchReplace, 4);
+    gl.uniform1f(this.u.uTouch, 1);
+    gl.activeTexture(gl.TEXTURE0);
+  }
+
+  clearTouch() { this.gl.uniform1f(this.u.uTouch, 0); }
 
   _upload(verts, uvs, idx) {
     const gl = this.gl, n = verts.length >> 1;

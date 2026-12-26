@@ -2,11 +2,15 @@
 
 A local page for translators of Twin Horizons. It shows every main-story and event-story cutscene, the stage talk and
 the phone chats, with the Chinese original next to the English. You rewrite a line; the tool tags each line as
-original English, machine translated or human translated (you never set the tag by hand). An optional tab, **Classic**,
+original English, machine translated, human translated or custom (you never set the tag by hand). An optional tab, **Classic**,
 shows the classic client (2017) the same way.
 
 This folder holds code only. It reads the game folder you made with the unpack tool. No game text, picture or model
 is in the repository.
+
+**Custom** lines are not from the game: some stages call a talk that no version of the game has text for, so the
+publisher wrote one. The editor shows why each talk is there under its tag. To see them all, pick "with custom lines"
+in the Show box. A custom line that you rewrite becomes human translated.
 
 ## Requirements
 
@@ -33,6 +37,7 @@ To run the server without the launcher: `python story_editor.py --game <game fol
 | `--official FILE` | an official English table; repeat for more (default: every table in `<game>/extra/pc/official/`) |
 | `--source FILE` | the Chinese table (default: the one in `<game>/game.apk`, else the data folder) |
 | `--stage-calls FILE` | the stage talk list (default: `<game>/extra/pc/stage-calls.json`) |
+| `--stage-texts FILE` | the custom stage talk (default: `<game>/extra/pc/stage-texts.json`) |
 | `--classic DIR` | the classic client folder (default: `<game>/extra/classic`); without it the Classic tab is hidden |
 | `--vgmstream FILE`, `--ffmpeg FILE` | the sound decoder and the optional Ogg encoder (see vgmstream) |
 | `--l2d-viewer DIR`, `--l2d-cache DIR` | the Live2D viewer (default: `../l2d-viewer`) and its cache |

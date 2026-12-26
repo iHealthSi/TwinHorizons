@@ -14,7 +14,7 @@ import os
 
 import UnityPy
 
-EXTRACTOR_VERSION = 1   # bump when the output changes: cached Spine models are extracted again
+EXTRACTOR_VERSION = 2   # bump when the output changes: cached Spine models are extracted again
 
 
 class NotSpine(Exception):
@@ -60,7 +60,9 @@ def atlas_pages(atlas):
     return pages
 
 
-def extract(bundle_path, out_dir):
+def extract(bundle_path, out_dir, extra_pages=()):
+    """Write the skeleton, its atlas, the atlas pages and extra_pages (PNG names that the atlas does not name,
+    e.g. the torn-clothes picture of a PoYi skin; a bundle may hold a Texture2D that no atlas page uses)."""
     skel, skel_name, atlas, textures = read(bundle_path)
     base = os.path.splitext(os.path.basename(bundle_path))[0]
     os.makedirs(out_dir, exist_ok=True)
@@ -69,7 +71,7 @@ def extract(bundle_path, out_dir):
         f.write(skel)
     with open(os.path.join(out_dir, base + ".atlas"), "w", encoding="utf-8", newline="\n") as f:
         f.write(atlas.replace("\r\n", "\n"))
-    warnings, pages = [], []
+    warnings, pages, extras = [], [], []
     by_lower = {k.lower(): v for k, v in textures.items()}
     for page in atlas_pages(atlas):
         stem = os.path.splitext(page)[0]
@@ -81,6 +83,16 @@ def extract(bundle_path, out_dir):
             continue
         tex.image.save(os.path.join(out_dir, page), compress_level=1)
         pages.append(page)
+    for page in extra_pages:
+        if not page or page in pages or page in extras:
+            continue
+        stem = os.path.splitext(page)[0]
+        tex = textures.get(stem) or by_lower.get(stem.lower())
+        if tex is None:
+            warnings.append("extra page %s: no Texture2D %s in the bundle" % (page, stem))
+            continue
+        tex.image.save(os.path.join(out_dir, page), compress_level=1)
+        extras.append(page)
     report = {
         "type": "spine",
         "bundle": os.path.abspath(bundle_path).replace("\\", "/"),
@@ -88,6 +100,7 @@ def extract(bundle_path, out_dir):
         "skeletonName": skel_name,
         "atlas": base + ".atlas",
         "pages": pages,
+        "extraPages": extras,
         "spine": (j.get("skeleton") or {}).get("spine", ""),
         "size": [(j.get("skeleton") or {}).get("width"), (j.get("skeleton") or {}).get("height")],
         "animations": {n: round(_duration(a), 4) for n, a in (j.get("animations") or {}).items()},

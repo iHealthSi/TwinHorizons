@@ -3,6 +3,7 @@
 import { parseAtlas, SkeletonData, Skeleton, Animation, Renderer, loadTexture, computeWorldVertices } from "/web/spine.js";
 import { ParticleScene } from "/web/particles.js";
 import { fitScene, DEFAULT_ASPECT } from "/web/screen.js";
+import { PoYiBrush } from "/web/poyi.js";
 
 const renderers = new WeakMap();
 const QUAD_UV = new Float32Array([0, 1, 0, 0, 1, 0, 1, 1]), QUAD_IDX = new Uint16Array([0, 1, 2, 2, 3, 0]);
@@ -38,6 +39,7 @@ export class SpineModel {
     m.look = {};
     m.extra = {};
     m.physicsOn = true;
+    m.poYi = null; m.poYiPage = null; m.onPoYiDone = null;
     if (info.spine) {
       const sp = info.spine, base = info.base;
       const [json, atlasText] = await Promise.all([
@@ -55,6 +57,15 @@ export class SpineModel {
           m.pages.set(p, t.tex);
           m.textures.push(t.tex);
         } catch (e) { /* a page the bundle lacks: its regions are not drawn */ }
+      }
+      // the torn-clothes picture is a Texture2D of the bundle that no atlas page names (unity_spine extra page)
+      const po = info.behaviour && info.behaviour.poYi;
+      if (po && po.replace) {
+        try {
+          const t = await loadTexture(gl, base + encodeURIComponent(po.replace));
+          m.poYiPage = t.tex;
+          m.textures.push(t.tex);
+        } catch (e) { m.poYiPage = null; }
       }
       m.skel = new Skeleton(m.data);
       if (m.scene && m.scene.spine) {
@@ -74,6 +85,19 @@ export class SpineModel {
     m.pose();
     return m;
   }
+
+  // Torn-clothes brush of a PoYi dress-up skin (catalog.po_yi of girl/spinesuit.txt).
+  setPoYi(info) {
+    if (!info || !this.poYiPage) return false;
+    this.poYi = { ...info, replaceTex: this.poYiPage, brush: new PoYiBrush(this.gl, info) };
+    return true;
+  }
+  startPoYi(screenW, screenH) {
+    if (!this.poYi) return false;
+    this.poYi.brush.begin(screenW, screenH);
+    return true;
+  }
+  stopPoYi() { if (this.poYi) this.poYi.brush.stop(); }
 
   // screen width / height of a title (screen.js): the frame and its pictures refit; the girls keep their size and their
   // offset from the centre, as in the game
@@ -100,6 +124,7 @@ export class SpineModel {
     if (this.cur) this.cur.t += dt;
     if (this.prev) { this.prev.t += dt; this.prev.mixT += dt; if (this.prev.mixT >= this.prev.mixDur) this.prev = null; }
     this.pose();
+    if (this.poYi && this.poYi.brush.update(dt) && this.onPoYiDone) this.onPoYiDone();
   }
 
   // the pose of the current time: setup pose, the animation being faded out, then the current one
@@ -212,6 +237,8 @@ export class SpineModel {
     if (fx) this.particles.draw(r, "back");
     const s = this.skel;
     if (s) {
+      const po = this.poYi, poOn = !!(po && po.brush.visible);
+      if (poOn) r.setTouch(po.brush.tex, po.replaceTex);
       let clip = null;
       for (const slot of s.drawOrder) {
         const i = slot.data.index, a = slot.attachment;
@@ -235,6 +262,7 @@ export class SpineModel {
         if (clip && clip.end === i) { r.clipEnd(); clip = null; }
       }
       if (clip) r.clipEnd();
+      if (poOn) r.clearTouch();
     }
     if (fx) this.particles.draw(r, "front");
     for (const im of this.images) if (im.layer === "front" && (im.logo ? showLogo : showBack)) this.drawImage(im);
@@ -244,6 +272,7 @@ export class SpineModel {
   }
 
   release() {
+    if (this.poYi) { this.poYi.brush.releaseTexture(); this.poYi = null; }
     for (const t of this.textures) this.gl.deleteTexture(t);
     this.textures = [];
     if (this.particles) { this.particles.release(this.gl); this.particles = null; }

@@ -4,6 +4,8 @@ Part of the Twin Horizons PC tools. A local page that shows every Live2D model o
 it: the idle sequence, the touch reactions, look-at and hair physics. It saves a model as standard Cubism files and
 exports a seamless loop video with a transparent background. It also plays the Spine animations (dress-up skins,
 animated cards with their backgrounds, the title girls), the sprite-rig animations, and shows the title screens.
+Each catalog row says whether it is a **Spine animation** or a **Static image**; the Fantasy Oath stars use both.
+With the classic client's APK it also shows the Live2D models of that older game (see Classic client).
 
 This folder holds code only. It reads the game folder you made on your PC; no game picture, model or table is in
 the repository. Author and copyright: Bad Hedgehog Studio.
@@ -47,6 +49,49 @@ computer only). `Ctrl+C` stops it.
 Everything the tool writes goes to `work/` in this folder (`--cache`, `L2D_VIEWER_CACHE`): tables, unpacked models,
 thumbnails, exports. Delete it at any time.
 
+## Classic client
+
+The models of the classic client (the older game of the series) use Cubism 2, which Cubism Core for Web cannot read.
+Give the page your own APK of that client: `--classic FILE`, `TH_CLASSIC`, or an `.apk` file in
+`<game>/extra/classic/`. Its models then have their own section at the end of the list, with keys `classic/<name>`.
+
+- Needs the .NET SDK 10 (`dotnet` on `PATH`). The viewer builds a small program (`classic_pose/`) in the cache, once.
+  It uses the Live2D library inside your APK to compute the poses.
+- A clip is computed when you first play it (under a second) and kept in the cache.
+- Clips named `face: ...` are the expressions, on top of the standing clip.
+- "As in game" plays the idle sequence of the client's main screen for the lowest affection level. Touches: head, face,
+  nose and hands. Other touch zones and the clips that belong to them are left out.
+- The poses are finished: no look-at while pressed, no physics switch. Layers, screenshots, ZIP and loop video work.
+
+## Local outfits
+
+Put a `custom.json` file under `<cache>/custom/girl02/l2d17_trial/` and place the replacement
+texture page beside it at `textures/texture_00.png`. Keep the dimensions, transparent areas and
+mesh layout of the original page. For a multi-page model, replace only the pages you need.
+
+```json
+{"name": "Trial dress", "base": "girl02/l2d01", "outfit": "Dress"}
+```
+
+Choose a numbered Live2D base for the same character. Give each trial a unique suffix after
+the model number, using lowercase letters, digits and underscores. Refresh the page and search
+for **Custom** or use the link `/#girl02/l2d17_trial`. The trial has its own thumbnail and shares
+the base rig, motions, physics, patch choices and touch regions. Change patches on the base.
+Screenshots, model ZIPs and video exports use the replacement pages. Clearing the unpacked
+model cache leaves local outfits intact.
+
+## Torn clothes
+
+Five dress-up outfits have the home screen's torn-clothes brush (`girl/spinesuit.txt`, rows with a `PoYiId`): the
+three Spine skins 2da7001 for girls 07, 10 and 16, and the Live2D skins 6/l2d7001 and 12/l2d7002. Their catalog rows
+carry a **Torn clothes** badge; search for **torn** to find them.
+
+Choose one, tick **Torn clothes brush** in Options and hold the left pointer button on her. A circle of 0.08 of the
+screen width follows the pointer and shows the outfit's other (torn) picture; the mask fills in at the game's rate.
+After `PoYiTime` (5 if the cell is empty) the PoYi animation plays and the idle sequence goes on. Untick the brush
+to put the normal picture back. Spine skins get the replacement page from the bundle (`unity_spine.py`'s extra
+page); for Live2D it is the page named by `ReplaceTex`.
+
 ## Commands
 
 | Command | Result |
@@ -76,5 +121,6 @@ Run from this folder. They need no game data; with `TH_GAME` set, the tests on r
 
     python -I test_game_data.py        (and every other test_*.py)
     node test_spine_js.mjs
+    node test_poyi_js.mjs              (the torn-clothes mask arithmetic)
 
 `L2D_REFERENCE` (a folder of an independent extraction) adds a byte comparison to `test_unity_l2d.py`.

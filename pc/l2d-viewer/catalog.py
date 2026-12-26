@@ -19,8 +19,8 @@ import os
 import re
 
 # girlNN/l2dXX: a Live2D bundle (l2d/girlNN/); girlNN/2daXX: a Spine bundle (2danimation/girlNN_2daXX.u);
-# title/<name>: a title screen (spine_catalog.TITLES)
-KEY_RE = re.compile(r"^(girl\d{2,4}/(l2d|2da)[0-9a-z_]+|girl\d{2}/stars|title/[a-z]+)$")
+# title/<name>: a title screen (spine_catalog.TITLES); classic/<name>: a model of the classic client (classic.py)
+KEY_RE = re.compile(r"^(girl\d{2,4}/(l2d|2da)[0-9a-z_]+|girl\d{2}/stars|title/[a-z]+|classic/[a-z]{2,32})$")
 
 
 def valid_key(key):
@@ -173,6 +173,39 @@ def names(tables, lang_path=None, cards_path=None):
     return cached(("names", tables, lang_path, cards_path), build)
 
 
+def po_yi(tables):
+    """{key: info} of the dress-up skins with a torn-clothes brush (girl/spinesuit.txt, PoYiId above 0).
+
+    The row's ModelId is the number of the Live2D (l2dNNNN) or Spine (2daNNNN) bundle. ReplaceTex is the other
+    picture shown under the pointer; PoYiTime is in the table's units (5 by default), and PoYiAnimation is a
+    logical motions.txt name (resolved to a clip by behaviour)."""
+    def load():
+        out = {}
+        for r in read_table(find_ci(tables, "girl/spinesuit.txt"), must="GirlId"):
+            try:
+                g, mid, pid = int(r["GirlId"]), int(r["ModelId"]), int(r.get("PoYiId") or 0)
+            except (KeyError, ValueError):
+                continue
+            if pid <= 0:
+                continue
+            try:
+                takes = float(r.get("PoYiTime") or 0)
+            except ValueError:
+                takes = 0
+            info = {
+                "id": pid,
+                "time": takes if takes > 0 else 5.0,
+                "animation": (r.get("PoYiAnimation") or "").strip(),
+                "replace": (r.get("ReplaceTex") or "").replace("\\", "/").rsplit("/", 1)[-1],
+                "replaced": (r.get("ReplacedTex") or "").replace("\\", "/").rsplit("/", 1)[-1],
+            }
+            for fmt in ("l2d", "2da"):
+                key = "girl%02d/%s%02d" % (g, fmt, mid) if mid < 100 else "girl%02d/%s%d" % (g, fmt, mid)
+                out[key] = info
+        return out
+    return cached(("poYi", tables), load)
+
+
 def roots_of(bundles):
     return [bundles] if isinstance(bundles, str) else [b for b in bundles if b]
 
@@ -228,7 +261,49 @@ def outfit_name(card_title, *girl_names):
     return card_title
 
 
-def build(bundles, cache, tables):
+# A private, texture-only outfit shares its base model's rig, clips and interaction tables.
+# Require a suffix so a local outfit cannot override a numbered game model.
+CUSTOM_KEY = re.compile(r"girl[0-9]{2,4}/l2d[0-9]+_[a-z0-9_]+")
+TEXTURE = re.compile(r"textures/texture_[0-9]+\.png")
+
+
+def custom_variant(bundles, cache, key):
+    if not CUSTOM_KEY.fullmatch(key) or find_bundle(bundles, key):
+        return None
+    folder = os.path.join(cache, "custom", key)
+    try:
+        with open(os.path.join(folder, "custom.json"), encoding="utf-8-sig") as f:
+            info = json.load(f)
+        if not isinstance(info, dict) or not all(isinstance(info.get(k), str) and info[k].strip()
+                                                for k in ("base", "name")):
+            return None
+        girl, suit = key.split("/")
+        base = info["base"]
+        if not re.fullmatch(girl + r"/l2d[0-9]+", base) or not find_bundle(bundles, base):
+            return None
+        textures = ["textures/" + file for file in os.listdir(os.path.join(folder, "textures"))]
+        if not any(TEXTURE.fullmatch(t) and os.path.isfile(os.path.join(folder, t)) for t in textures):
+            return None
+        return {"key": key, "girl": girl, "suit": suit, "modelId": model_id(suit),
+                "name": info["name"], "outfit": str(info.get("outfit", "")), "card": "",
+                "format": "live2d", "kind": "Custom", "customBase": base,
+                "extracted": os.path.isfile(os.path.join(cache, "models", base, "extract.json")),
+                "thumb": os.path.isfile(os.path.join(cache, "thumbs", key + ".png"))}
+    except (OSError, ValueError):
+        return None
+
+
+def custom_models(bundles, cache):
+    from pathlib import Path
+    root = Path(cache) / "custom"
+    for manifest in sorted(root.glob("girl*/l2d*_*/custom.json")):
+        row = custom_variant(bundles, cache, manifest.parent.relative_to(root).as_posix())
+        if row:
+            yield row
+
+
+def build(bundles, cache, tables, extra=()):
+    """The list. extra: finished rows of another source (classic.catalog_rows)."""
     nm = names(tables)
     models = []
     for girl, suit, path in scan(bundles):
@@ -263,6 +338,12 @@ def build(bundles, cache, tables):
                    if m["girl"] == "girl304" and re.match(r"2da\d\d$", m["suit"])}
     models += oath_stars.rows(bundles, cache, tables, nm, skip=spine_stars)
     models = merge_same_models(models, cache)
+    models.extend(custom_models(bundles, cache))  # local outfits stay distinct even when their base was merged
+    models.extend(extra)
+    po = po_yi(tables)
+    for m in models:
+        if m["key"] in po:
+            m["poYi"] = {"id": po[m["key"]]["id"], "time": po[m["key"]]["time"]}
     stars_label = oath_stars.label(tables)
     usage = load_usage(cache)
     girls = {}
@@ -291,7 +372,7 @@ MERGE = {"girl117": "girl113",      # Cecilia is Allocer
 GROUP_NAMES = {"girl113": "Allocer (Cecilia)",
                "girl120": "Asuka (Joker)",           # Asuka, in Joker's body (the stitched patch and crown)
                "girl125": "Unnamed enemy (mon_249)", # no name in the English text; its atlas parts are mon_249_*
-               "props": "Props and UI animations", "title": "Title screens"}
+               "props": "Props and UI animations", "title": "Title screens", "classic": "Classic client"}
 # the models of a merged character: which one each is (the English text names them)
 MERGED_NAMES = {"girl113/l2d01": "Allocer", "girl117/l2d01": "Cecilia",
                 "girl106/l2d01": "Nidhogg (boy)", "girl116/l2d01": "Nidhogg (dragon)",
@@ -328,8 +409,8 @@ def group_name(group, nm):
 def section_of(group):
     if group == "title":
         return "title"
-    if group in ("props",):
-        return "props"
+    if group in ("props", "classic"):
+        return group
     if group in CUSTOM:
         return "custom"
     n = re.match(r"girl(\d+)$", group)
@@ -515,6 +596,12 @@ def behaviour(key, rep, anim, tables=None, spine=False):
                             "ignorePhysics": (r.get("IgnorePhysic") or "").strip()}
         return c
 
+    py = po_yi(tables).get(key)
+    po = None
+    if py:
+        po = dict(py)
+        po["animationClip"] = clip_of(py["animation"]) if py.get("animation") else None
+
     def steps(seq_key):
         cells = T["sequence"].get(seq_key + "_normal") or T["sequence"].get(seq_key)
         if not cells:
@@ -622,4 +709,4 @@ def behaviour(key, rep, anim, tables=None, spine=False):
     if not idle:
         idle = fallback["idle"]
     return {"source": "tables", "idle": idle, "idleR": idle_r, "actions": actions, "look": look,
-            "clipInfo": clip_info, "stand": stand}
+            "clipInfo": clip_info, "stand": stand, "poYi": po}

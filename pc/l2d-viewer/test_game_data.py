@@ -64,6 +64,17 @@ class FromDataFolder(unittest.TestCase):
         game_data.materialize(DATA, self.out)
         self.assertEqual(os.path.getmtime(stamp), before)
 
+    def test_torn_clothes_rows(self):
+        """The five dress-up skins with the home screen's brush (girl/spinesuit.txt's PoYiId rows)."""
+        py = catalog.po_yi(self.out)
+        for key in ("girl06/l2d7001", "girl12/l2d7002", "girl07/2da7001", "girl10/2da7001", "girl16/2da7001"):
+            self.assertIn(key, py)
+        info = py["girl06/l2d7001"]
+        self.assertEqual(info["replace"], "texture_01.png")
+        self.assertEqual(info["time"], 5.0)          # the cell is empty: the default
+        self.assertEqual(info["animation"], "Lgirl06_dapo")
+        self.assertEqual(py["girl10/2da7001"]["replace"], "girl10_2da7001_1.png")
+
 
 class CardsFile(unittest.TestCase):
     """The card table comes from cards.json, a JSON list of rows."""

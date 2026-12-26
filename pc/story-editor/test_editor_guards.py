@@ -293,6 +293,56 @@ class Files(Work):
             del se.GROUP_DIR["zz"]
 
 
+class CustomTalk(Work):
+    """Text written for stage talk that the game has no text for (--stage-texts)."""
+    WRITTEN = {"faces": {"Ann": "Npc/icon_n_girl1.png", "Bea": "Npc/icon_n_girl2.png"},
+               "story": {"Level1_2_1": {"why": "bridge", "lines": [["Ann", "First."], ["Bea", "Second."]]},
+                         "Level1_2_2": {"why": "hint", "lines": [["Bea", "New."]]}},
+               "girl": {"Level1_2_3": {"why": "tip", "lines": [["Ann", "Tip."]]},
+                        "Level1_2_4": {"why": "tip", "lines": [["Bea", "New tip."]]}}}
+    CALLS = {"storyCalls": {"Level1_2_1": ["m"], "Level1_2_2": ["m"], "Level1_2_9": ["m"]},
+             "girlCalls": {"Level1_2_3": ["m"], "Level1_2_4": ["m"]}, "storyMissing": ["Level1_2_2", "Level1_2_9"],
+             "girlMissing": ["Level1_2_4"], "girlNoText": ["Level1_2_3"]}
+
+    def talk(self, **more):
+        rows = [("Level1_2_1", 1, "_StoryMsg.Level1_2_1.1.Content", se.PHONE_NO_FACE)]
+        table = "\n".join(["1", "2", "key\tIconPath\tMsg", "Level1_2_3\t%s\tLevel1_2_3.Msg" % se.PHONE_NO_FACE])
+        real, se.story_msg_rows = se.story_msg_rows, lambda env, log: rows
+        try:
+            return se.stage_talk({"language/ignore/girlmsg.txt": table}, None, lambda k: False, {}, calls=self.CALLS,
+                                 log=lambda *a: None, **more)
+        finally:
+            se.story_msg_rows = real
+
+    def test_written_lines_take_the_place_of_the_rows(self):
+        groups, stats, texts = self.talk(written=self.WRITTEN)
+        got = {s["name"].split(" ")[0]: [(st["k"], st["sp"]) for st in s["steps"]] for s in groups[1, 2]}
+        self.assertEqual(got, {
+            "Level1_2_1": [("_StoryMsg.Level1_2_1.1.Content", "1"), ("_StoryMsg.Level1_2_1.2.Content", "2")],
+            "Level1_2_2": [("_StoryMsg.Level1_2_2.1.Content", "2")],
+            "Level1_2_3": [("_GirlMsg.Level1_2_3.Msg", "1")], "Level1_2_4": [("_GirlMsg.Level1_2_4.Msg", "2")],
+            "Level1_2_9": [("_StoryMsg.Level1_2_9.1.Content", got["Level1_2_9"][0][1])]})
+        self.assertEqual(texts["_StoryMsg.Level1_2_1.2.Content"], ("Second.", "custom", "bridge"))
+        self.assertEqual(texts["_StoryMsg.Level1_2_9.1.Content"], (se.PLACEHOLDER % "Level1_2_9", "placeholder"))
+        self.assertEqual((stats["custom"], stats["placeholders"], len(texts)), (5, 1, 6))
+
+    def test_without_the_list_the_talk_is_as_before(self):
+        _, stats, texts = self.talk()
+        self.assertEqual((stats["custom"], stats["placeholders"]), (0, 4))
+        self.assertEqual({v[1] for v in texts.values()}, {"placeholder"})
+
+    def test_the_tag_and_an_edit(self):
+        data = small_data()
+        data["texts"]["a.1"], data["texts"]["a.2"] = ["Written."], [se.PLACEHOLDER % "x"]
+        data["phoneTexts"] = {"a.1": ["Written.", "custom", "bridge"]}
+        store = se.Store(data)
+        self.assertEqual((store.info("a.1")["tag"], store.info("a.1")["why"]), ("custom", "bridge"))
+        self.assertEqual((store.info("a.2")["tag"], store.info("a.2")["why"]), ("missing", None))
+        self.assertEqual(store.counts(["a.1", "a.2"]), {"custom": 1, "missing": 1})
+        self.assertEqual(store.save("a.1", "Better.")["tag"], "human")
+        self.assertEqual(store.revert("a.1")["tag"], "custom")
+
+
 class Caches(Work):
     def test_nav_search_and_scene_equal_after_a_cache_clear(self):
         store = se.Store(small_data())

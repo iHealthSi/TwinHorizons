@@ -15,7 +15,7 @@
   /* one accent: the primary action and the selection */
   --accent:#e8a838; --on-accent:#1a1405; --accent-soft:rgba(232,168,56,.14);
   /* tag colours carry meaning only */
-  --original:#6c9bf2; --machine:#e0a030; --human:#4cc38a; --untranslated:#e26a6a; --missing:#b784dc; --untagged:#7d8493;
+  --original:#6c9bf2; --machine:#e0a030; --human:#4cc38a; --untranslated:#e26a6a; --missing:#b784dc; --untagged:#7d8493; --custom:#f08cc0;
   --r-ctl:8px; --r-card:12px;
   --mono:ui-monospace,"Cascadia Mono",Consolas,monospace;
   --ease:cubic-bezier(.2,.7,.2,1);
@@ -51,7 +51,7 @@ header .spacer{flex:1}
 #search::placeholder{color:var(--dim)}
 .chip{display:inline-flex;align-items:center;gap:8px;border-radius:999px;padding:0 8px;height:20px;font-size:12px;color:var(--text2);background:var(--raise);white-space:nowrap}
 .dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex:none}
-.t-original{background:var(--original)} .t-machine{background:var(--machine)} .t-human{background:var(--human)}
+.t-original{background:var(--original)} .t-machine{background:var(--machine)} .t-human{background:var(--human)} .t-custom{background:var(--custom)}
 .t-untranslated{background:var(--untranslated)} .t-missing{background:var(--missing)} .t-untagged{background:var(--untagged)}
 
 aside{background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
@@ -154,6 +154,7 @@ main{display:grid;grid-template-columns:1fr 384px;min-height:0;min-width:0}
 #edtext{width:100%;min-height:160px;resize:vertical;padding:12px;font-size:15px;line-height:1.55}
 #edtext:focus{outline:0;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
 #edtag{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--dim)}
+#edwhy{font-size:12px;line-height:1.45;color:var(--text2);overflow-wrap:anywhere}
 #edtag .chip{height:24px;padding:0 10px;font-size:13px;color:var(--text);background:none;box-shadow:inset 0 0 0 1px var(--line2);cursor:default}
 .ref.src{box-shadow:0 0 0 1px var(--line2)}
 .ref.src .b{font-size:15px;line-height:1.6}
@@ -299,6 +300,7 @@ kbd{background:var(--raise);box-shadow:inset 0 -1px 0 var(--line2),0 0 0 1px var
       <option value="">all scenes</option>
       <option value="machine">with machine translated lines</option>
       <option value="human">with human translated lines</option>
+      <option value="custom">with custom lines</option>
       <option value="original">with original English lines</option>
       <option value="untagged">with lines that have no tag</option>
       <option value="problem">with untranslated or missing lines</option>
@@ -356,6 +358,7 @@ kbd{background:var(--raise);box-shadow:inset 0 -1px 0 var(--line2),0 0 0 1px var
     <div id="edbody" hidden>
       <div id="edkey" title="Click to copy the key"></div>
       <div id="edtag" title="Set by the tool from the text. It changes when you save a new text."></div>
+      <div id="edwhy" hidden></div>
       <div id="edzh"></div>
       <textarea id="edtext" spellcheck="true"></textarea>
       <div class="edrow">
@@ -368,7 +371,7 @@ kbd{background:var(--raise);box-shadow:inset 0 -1px 0 var(--line2),0 0 0 1px var
     <div class="help">
       <kbd>Space</kbd> <kbd>→</kbd> next line &nbsp; <kbd>←</kbd> back &nbsp; <kbd>E</kbd> edit &nbsp; <kbd>L</kbd> EN / CN &nbsp; <kbd>M</kbd> mute<br>
       <kbd>Ctrl</kbd> <kbd>Enter</kbd> save &nbsp; <kbd>Esc</kbd> leave the text box
-      <p>The tag is set by the tool: original English = the text equals an official English text; machine translated = other text of the table; human translated = a text you saved.</p>
+      <p>The tag is set by the tool: original English = the text equals an official English text; machine translated = other text of the table; human translated = a text you saved; custom = a line the game has no text for, written for this build.</p>
       <p>Stage talk, chats and moments: View shows the whole conversation, with the lines after each reply side by side. Click a line to edit it.</p>
     </div>
   </section>
@@ -392,8 +395,8 @@ kbd{background:var(--raise);box-shadow:inset 0 -1px 0 var(--line2),0 0 0 1px var
 "use strict";
 const $ = (s, r = document) => r.querySelector(s);
 const TAG_LABEL = {original: "Original English", machine: "Machine translated", human: "Human translated",
-                   untagged: "No tag", untranslated: "Not translated", missing: "No text (raw key)"};
-const TAG_ORDER = ["original", "machine", "human", "untagged", "untranslated", "missing"];
+                   custom: "Custom text", untagged: "No tag", untranslated: "Not translated", missing: "No text (raw key)"};
+const TAG_ORDER = ["original", "machine", "human", "custom", "untagged", "untranslated", "missing"];
 const S = {nav: null, tab: "main", flat: [], scene: null, sceneId: null, mode: "play", key: null,
            p: null, typing: null, lang: "en"};
 
@@ -529,7 +532,10 @@ function curIndex() { return S.flat.findIndex(f => f.id === S.sceneId && f.tab =
 async function openScene(idx, key) {
   const f = S.flat[idx];
   if (!f) return;
-  S.scene = await api("/api/scene?id=" + encodeURIComponent(f.id));
+  const request = S.sceneRequest = Symbol();
+  const scene = await api("/api/scene?id=" + encodeURIComponent(f.id));
+  if (request !== S.sceneRequest) return;
+  S.scene = scene;
   S.sceneId = f.id;
   if (S.tab !== f.tab) { S.tab = f.tab; document.querySelectorAll(".tabs button").forEach(b => b.classList.toggle("on", b.dataset.tab === S.tab)); renderTotals(); }
   $("#crumb").innerHTML = f.path.map((p, i) => i === f.path.length - 1 ? "<b>" + esc(p) + "</b>" : "<span>" + esc(p) + " › </span>").join("") +
@@ -1261,6 +1267,8 @@ function renderEditor() {
   const ta = $("#edtext");
   if (ta.dataset.key !== S.key || ta.dataset.base !== String(d.text)) { ta.value = d.text == null ? "" : d.text; ta.dataset.key = S.key; ta.dataset.base = String(d.text); }
   $("#edtag").innerHTML = '<span class="chip"><i class="dot t-' + d.tag + '"></i>' + esc(TAG_LABEL[d.tag] || d.tag) + "</span>";
+  $("#edwhy").hidden = !d.why;
+  $("#edwhy").textContent = d.why ? "Not from the game. Purpose: " + d.why : "";
   $("#edzh").innerHTML = S.nav && S.nav.source ? '<div class="ref src"><div class="h">Chinese original · ' + esc(d.sourceFrom || S.nav.source) + '</div><div class="b zh" lang="zh-Hans">' +
     (d.source ? rich(d.source) : '<span class="rawkey">not in the Chinese table</span>') + "</div></div>" : "";
   $("#revert").disabled = !d.edited;
@@ -1280,18 +1288,34 @@ function afterChange(i) {
   if (st && !p.done) { const was = $("#optType").checked; $("#optType").checked = false; showStep(st, st.t === "title"); $("#optType").checked = was; }
   loadNav();
 }
-async function save() {
-  if (!S.key) return;
+// Serialize writes to a line so an earlier save cannot finish after a later revert.
+const pendingEdits = new Map();
+async function changeLine(reverting) {
+  const key = S.key;
+  if (!key) return;
+  const text = $("#edtext").value;
+  const send = () => reverting ? api("/api/revert", {key}) : api("/api/save", {key, text});
+  const last = pendingEdits.get(key);
+  const request = last ? last.then(send, send) : send();
+  pendingEdits.set(key, request);
   try {
-    const i = await api("/api/save", {key: S.key, text: $("#edtext").value});
-    afterChange(i); toast("Saved: " + TAG_LABEL[i.tag].toLowerCase());
-  } catch (e) { toast("Save failed: " + e.message, 6000); }
+    const i = await request;
+    if (pendingEdits.get(key) !== request) return;
+    if (S.scene && Object.hasOwn(S.scene.texts, key)) {
+      const box = $("#edtext");
+      if (S.key === key) {
+        // Acknowledge the saved base without replacing typing since the click.
+        if (box.value !== text) box.dataset.base = String(i.text);
+        else delete box.dataset.base;
+      }
+      afterChange(i);
+    } else loadNav();
+    toast(reverting ? "Reverted" : "Saved: " + TAG_LABEL[i.tag].toLowerCase());
+  } catch (e) { toast((reverting ? "Revert" : "Save") + " failed: " + e.message, 6000); }
+  finally { if (pendingEdits.get(key) === request) pendingEdits.delete(key); }
 }
-async function revert() {
-  if (!S.key) return;
-  try { const i = await api("/api/revert", {key: S.key}); $("#edtext").dataset.base = ""; afterChange(i); toast("Reverted"); }
-  catch (e) { toast("Revert failed: " + e.message, 6000); }
-}
+function save() { return changeLine(false); }
+function revert() { return changeLine(true); }
 
 // ---------------------------------------------------------------- wiring
 function setMode(m) {

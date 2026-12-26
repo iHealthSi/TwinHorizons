@@ -148,6 +148,7 @@ class LocalRequests(unittest.TestCase):
         cls.srv.shutdown()
         cls.srv.server_close()
         shutil.rmtree(cls.H.args.cache, ignore_errors=True)
+        shutil.rmtree(cls.H.args.bundles, ignore_errors=True)
 
     def req(self, method, path, headers=None, body=None, gui=True):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
@@ -163,6 +164,62 @@ class LocalRequests(unittest.TestCase):
         out = (r.status, json.loads(r.read() or b"{}"))
         c.close()
         return out
+
+    def test_custom_outfit(self):
+        import io
+        import zipfile
+        from pathlib import Path
+
+        def binary(path):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            try:
+                conn.request("GET", path)
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                return response.read()
+            finally:
+                conn.close()
+
+        base, key = "girl02/l2d01", "girl02/l2d17_trial"
+        page = "textures/texture_00.png"
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.multiple(self.H.args, bundles=tmp, cache=tmp):
+            root = Path(tmp)
+            bundle = root / "l2d" / (base + ".u")
+            bundle.parent.mkdir(parents=True)
+            bundle.write_bytes(bytes(18000))
+            source = root / "models" / base
+            variant = root / "custom" / key
+            for folder, data in [(source, b"original"), (variant, b"replacement")]:
+                (folder / "textures").mkdir(parents=True)
+                (folder / page).write_bytes(data)
+            (variant / "custom.json").write_text(json.dumps({"base": base, "name": "Trial"}))
+            (source / "extract.json").write_text(json.dumps({"model3": "rig.model3.json", "textures": [page],
+                                                             "motions": {"test_stand": {}, "test_nod": {}}}))
+            (source / "animator.json").write_text("{}")
+            (source / "rig.moc3").write_bytes(b"native")
+            (variant / "rig.moc3").write_bytes(b"ignore")
+            status, cat = self.req("GET", "/api/catalog")
+            self.assertEqual(status, 200)
+            rows = {m["key"]: m for m in cat["models"]}
+            self.assertEqual(rows[key]["kind"], "Custom")
+            self.assertEqual(rows[key]["customBase"], base)
+            self.assertIn(base, rows)
+            with unittest.mock.patch.object(l2d_viewer, "ensure_extracted", return_value=str(source)) as ensure:
+                with unittest.mock.patch.object(l2d_viewer.catalog, "behaviour", return_value={"actions": ["nod"]}) as beh:
+                    status, payload = self.req("GET", "/api/model/" + key)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(ensure.call_args.args[1], base)
+                    self.assertEqual(beh.call_args.args[0], base)
+                    self.assertEqual(payload["behaviour"]["actions"], ["nod"])
+                    self.assertEqual(payload["base"], "/models/" + key + "/")
+                    self.assertEqual(payload["key"], key)
+                with zipfile.ZipFile(io.BytesIO(binary("/api/zip/" + key))) as archive:
+                    self.assertEqual(archive.read(key.replace("/", "-") + "/" + page), b"replacement")
+            self.assertEqual(binary(payload["base"] + "rig.moc3"), b"native")
+            self.assertEqual(binary(payload["base"] + page), b"replacement")
+            self.assertEqual(binary("/models/" + base + "/" + page), b"original")
+            (variant / "custom.json").write_text(json.dumps({"base": "../l2d01", "name": "Bad"}))
+            self.assertIsNone(l2d_viewer.catalog.custom_variant(tmp, tmp, key))
 
     def test_own_host_passes(self):
         self.assertEqual(self.req("GET", "/api/job/none")[0], 404)   # past the guard, no such job

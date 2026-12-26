@@ -14,6 +14,7 @@
 import { L2DModel } from "/web/runtime.js";
 import { SpineModel } from "/web/spine-model.js";
 import { RigModel } from "/web/rig-model.js";
+import { ClassicModel } from "/web/classic-model.js";
 
 const canvas = document.getElementById("c");
 let gl = null, model = null, spine = false;
@@ -34,7 +35,7 @@ window.__r = {
     gl = canvas.getContext("webgl2", { alpha: true, premultipliedAlpha: true, preserveDrawingBuffer: true, antialias: false, stencil: true });
     const info = await (await fetch("/api/model/" + key)).json();
     if (info.error) throw new Error(info.error);
-    model = info.format === "rig" ? await RigModel.load(gl, info) : await SpineModel.load(gl, info);
+    model = info.format === "rig" ? await RigModel.load(gl, info) : info.format === "classic" ? await ClassicModel.load(gl, info) : await SpineModel.load(gl, info);
     model.showBackground = opt.background !== false;
     model.showLogo = opt.logo !== false;
     model.showEffects = opt.effects !== false;
@@ -59,9 +60,10 @@ window.__r = {
   step(dt, n = 1) { for (let i = 0; i < n; i++) model.update(dt); return model.time; },
   // exact clip clock: absolute step k plays clip time (k mod N) / fps, N = steps per clip period
   clip: null, k: 0, N: 0, fps: 60,
-  setClip(name, fps) {
+  async setClip(name, fps) {
     const dur = spine ? model.motionMeta[name] && model.motionMeta[name].duration : model.motionJson[name] && model.motionJson[name].Meta.Duration;
     if (!dur) return false;
+    if (model.ready) await model.ready(name);       // a classic model loads its clips one by one
     this.clip = name; this.fps = fps; this.k = 0;
     this.N = Math.round(dur * fps);
     return true;
