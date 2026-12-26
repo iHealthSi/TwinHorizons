@@ -127,7 +127,7 @@ class GameFolder(unittest.TestCase):
         cfg = {}
         self.assertEqual(start.ask_game_folder(cfg), ["--game", str((self.dir / "game").resolve())])
         self.assertEqual(start.load_config(), cfg)
-        self.assertEqual(start.CONFIG, self.dir / "work" / "config.json")
+        self.assertEqual(start.CONFIG, (self.dir / "work" / "config.json").resolve())
 
     def test_work_folder_holds_everything(self):
         start.set_work(self.dir / "elsewhere")
