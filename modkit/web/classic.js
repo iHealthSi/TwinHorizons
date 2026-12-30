@@ -2,7 +2,7 @@
 // The installed game's FIRST HORIZON, Spine and static art share the same camera and export controls.
 async function classicModels(root) {
   window.stopClassic?.();
-  const { SHAPES, DEFAULT_ASPECT } = await import("./screen.js");
+  const { SHAPES, DEFAULT_ASPECT, viewportOf, screenToWorld } = await import("./screen.js");
   const search = el("input", { type: "search", placeholder: "Find a model or card", style: "width:100%" });
   const group = el("select", { style: "width:100%" }), list = el("div"), stage = el("div", { className: "stage" }), tools = el("div", { className: "tools" });
   const labels = { classic: "FIRST HORIZON · Live2D", spine: "NEXT HORIZON · Spine", static: "NEXT HORIZON · Pictures",
@@ -42,11 +42,12 @@ async function classicModels(root) {
     }
     if (!current()) return;
     let zoom = 1, panX = 0, panY = 0, drag;
-    function draw() {
-      const w = canvas.width, h = canvas.height;
+    function viewport() {
       const pad = player?.isTitle ? 1 : 1.04;   // a title's frame fills the canvas edge to edge
-      const unit = Math.max((box.x1 - box.x0) / w, (box.y1 - box.y0) / h) * pad / zoom;
-      const cx = (box.x1 + box.x0) / 2 - panX * w * unit, cy = (box.y1 + box.y0) / 2 + panY * h * unit;
+      return viewportOf(box, canvas.width, canvas.height, { zoom, panX, panY, pad });
+    }
+    function draw() {
+      const { w, h, unit, cx, cy } = viewport();
       if (image) {
         const ctx = canvas.getContext("2d");
         ctx.clearRect(0, 0, w, h);
@@ -119,7 +120,7 @@ async function classicModels(root) {
         pose(exporting ? seconds : t);
         return canvas;
       }, duration || 6));
-      else pose(0);
+      else { output.firstElementChild?.setSuggestedSeconds?.(duration || 6); pose(0); }
     });
     const start = safe(async () => {
       idleMode = choices.value === "__idle"; touchReturn = null;
@@ -133,8 +134,7 @@ async function classicModels(root) {
     canvas.onclick = safe(async e => {
       if (!touches.length || !box || !clip || touchReturn || (downAt && Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 5)) return;
       const r = canvas.getBoundingClientRect();
-      const wx = box.x0 + (e.clientX - r.left) / r.width * (box.x1 - box.x0);
-      const wy = box.y1 - (e.clientY - r.top) / r.height * (box.y1 - box.y0);
+      const [wx, wy] = screenToWorld((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height, viewport());
       const hit = touches.find(x => wx >= x.region[0] && wx <= x.region[2] && wy >= x.region[1] && wy <= x.region[3]);
       if (!hit) return;
       touchReturn = clip;

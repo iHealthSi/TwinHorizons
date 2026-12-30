@@ -2,13 +2,13 @@
 
 An offline game for Windows and Android: one game, two stories, no account and no connection.
 
-This repository contains the starter source for version **0.2.19** and the shared source for Twin Horizons Tools. It does not include the game library, game data or saves.
+This repository contains the starter source for version **0.2.2** and the shared source for Twin Horizons Tools. It does not include the game library, game data or saves.
 
 ## For players
 
-Version 0.2.19 uses a Windows executable or an Android APK and a matching data file for that platform. Each starter can open a local data file. Keep your saves when you update.
+Version 0.2.2 uses a Windows executable or an Android APK and a matching data file for that platform. Each starter can open a local data file. Keep your saves when you update.
 
-The 0.0.8 loader and activation codes belong to the earlier Android app. They cannot install 0.2.19.
+The 0.0.8 loader and activation codes belong to the earlier Android app. They cannot install 0.2.2.
 
 ## For developers
 

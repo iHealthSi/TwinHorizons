@@ -33,3 +33,13 @@ export function fitScene(scene, aspect, images) {
   }
   return [fw, fh];
 }
+
+// The visible part of a classic viewer frame: same numbers as draw() and the pointer lookup.
+export function viewportOf(box, w, h, { zoom = 1, panX = 0, panY = 0, pad = 1.04 } = {}) {
+  const unit = Math.max((box.x1 - box.x0) / w, (box.y1 - box.y0) / h) * pad / zoom;
+  return { w, h, unit, cx: (box.x1 + box.x0) / 2 - panX * w * unit, cy: (box.y1 + box.y0) / 2 + panY * h * unit };
+}
+
+export function screenToWorld(x, y, view) {
+  return [view.cx + (x - .5) * view.w * view.unit, view.cy - (y - .5) * view.h * view.unit];
+}

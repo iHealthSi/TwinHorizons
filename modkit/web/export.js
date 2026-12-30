@@ -9,7 +9,11 @@ function downloadMedia(blob, name) {
 // Render at a fixed clock, independent of monitor refresh rate and encoding time.
 function loopControls(canvas, filename, drawSeconds, seconds = 6) {
   const number = (value, min, max, step = 1) => el("input", { type: "number", value, min, max, step });
-  const duration = number(Math.max(.1, Math.min(60, seconds)).toFixed(2), .1, 60, .01);
+  const clock = value => Math.max(.1, Math.min(60, value)).toFixed(2);
+  let suggested = clock(seconds);
+  const duration = number(suggested, .1, 60, .01);
+  let edited = false;
+  duration.addEventListener("input", () => { edited = true; });
   const height = number(1600, 256, 4096, 2), fps = number(30, 5, 60);
   const field = (label, input) => el("label", { className: "row" }, label, input);
   const status = el("output", { role: "status" });
@@ -50,8 +54,14 @@ function loopControls(canvas, filename, drawSeconds, seconds = 6) {
       await drawSeconds(null);
     }
   }) }, "Export WebM");
-  return el("details", {}, el("summary", {}, "Export loop video"),
+  const details = el("details", {}, el("summary", {}, "Export loop video"),
     el("p", { className: "dim" }, "Transparent WebM with FFmpeg. The preview sets the framing."),
     field("Seconds", duration), field("Height (px)", height), field("Frames per second", fps),
     el("div", { className: "row" }, start, stop), status);
+  details.setSuggestedSeconds = value => {
+    const next = clock(value);
+    if (!edited) duration.value = next;
+    suggested = next;
+  };
+  return details;
 }
