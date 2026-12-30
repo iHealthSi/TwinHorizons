@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>ModKit</RootNamespace>
+    <AssemblyName>Tools.Web</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="tests/**/*.cs" />
+    <None Remove="tests/**/*" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="web/*" LogicalName="web/%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

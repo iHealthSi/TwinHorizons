@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Twin Horizons tools</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="story.css">
+</head>
+<body>
+<header>
+  <h1>Twin Horizons tools</h1>
+  <nav id="tabs"><button data-tab="mods">Mods</button><button data-tab="story">Story</button><button data-tab="models">Models</button><button data-tab="saves">Saves</button></nav>
+  <label id="target">Changes go into <select id="mod"></select></label>
+  <button id="where" class="quiet" title="Choose the folder of the game"></button>
+</header>
+<div id="say" role="status"></div>
+<div id="catalogs" hidden><button data-view="live">NEXT HORIZON · Live2D</button> <button data-view="classic">FIRST HORIZON · Spine · Images</button></div>
+<main id="page"></main>
+<dialog id="ask"></dialog>
+<script src="models.js"></script><script src="export.js"></script><script src="patches.js"></script>
+<script src="viewer.js"></script><script src="classic.js"></script><script src="story.js"></script>
+<script src="saves.js"></script><script src="app.js"></script>
+</body>
+</html>

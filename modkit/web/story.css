@@ -1,0 +1,7 @@
+/* The story player stage (web/story.js). */
+.storyStage { position: relative; width: min(100%, 900px); aspect-ratio: 15/16; margin: 0 auto; background: #151821 center/contain no-repeat; border: 1px solid var(--line, #444); overflow: hidden; }
+.storyStage canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.storyText { position: absolute; left: 4%; right: 4%; bottom: 3%; padding: 10px 14px; background: rgba(10, 10, 16, .78); color: #fff; border-radius: 8px; min-height: 64px; }
+.storyText strong { display: block; margin-bottom: 4px; }
+.storyText #choices, .storyText .row { margin-top: 8px; flex-wrap: wrap; }
+.storyBar { position: sticky; top: 0; background: var(--back, #111); padding: 6px 0; z-index: 2; }
