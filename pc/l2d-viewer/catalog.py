@@ -363,7 +363,7 @@ def build(bundles, cache, tables, extra=()):
 
 
 # ------------------------------------------------------------------------------------------------ list arrangement
-# How the list groups and names the models (the viewer's choices, Alex 2026-12-13): the bundle folders (girlNN) are
+# How the list groups and names the models (the viewer's choices): the bundle folders (girlNN) are
 # kept as keys; a model may be shown under another group (m["group"]).
 # One character with two ids in the game data: shown as one.
 MERGE = {"girl117": "girl113",      # Cecilia is Allocer

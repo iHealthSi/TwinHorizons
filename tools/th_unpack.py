@@ -30,7 +30,7 @@ try:
 except ImportError as e:
     sys.exit('%s\nThis tool needs the cryptography package: %s -m pip install cryptography' % (e, sys.executable))
 
-PUBLISHER = HERE.parent / 'loader' / 'res' / 'raw' / 'publisher.der'
+PUBLISHER = HERE / 'publisher.der'
 EXTRA_ID = re.compile(r'[a-z][a-z0-9-]{0,31}')
 STATE = '.state.json'          # size, mtime and SHA-256 of files this tool wrote: a re-run need not hash them again
 

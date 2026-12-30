@@ -17,3 +17,9 @@ saves/
 game/
 toolset.local.json
 webview2/
+
+# Godot
+.godot/
+bin/
+obj/
+*.import
