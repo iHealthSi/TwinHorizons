@@ -316,7 +316,7 @@ def build(bundles, cache, tables, extra=()):
             # a title with another girl's name ("Official Dress - Rococo" on a card of Cornelia; "Cat Ears- Carol",
             # an older English name of Kaanal): the card's own outfit name
             name = short if short != name else (info.get("outfit") or name)
-        name = name.replace("​", "") if name else name       # the game text has "Sea ​​moon" (zero-width spaces)
+        name = name.replace("\u200b", "") if name else name       # the game text has "Sea \u200b\u200bmoon" (zero-width spaces)
         models.append({
             "key": key, "girl": girl, "suit": suit, "modelId": model_id(suit),
             "girlName": girl_name,

@@ -1,6 +1,6 @@
-# Twin Horizons PC tools
+# Twin Horizons PC tools for the earlier Android app
 
-Additional tools for the game. They require a Windows PC. No phone is needed. Each tool has its own folder, launcher and README.
+These tools use the file formats of version 0.0.8. Use them only with the earlier app. They require a Windows PC. No phone is needed. Each tool has its own folder, launcher and README.
 
 This folder holds the publisher's code only. You bring your own copy of the game files.
 

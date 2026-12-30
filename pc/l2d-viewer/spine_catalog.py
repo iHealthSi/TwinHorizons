@@ -252,7 +252,7 @@ def models(bundles, cache, tables, girl_names):
             name = short if short != name else (info.get("outfit") or name)
         rows.append({
             "key": key, "girl": girl, "suit": suit, "modelId": int(num.group(1)) if num else -1, "girlName": gname,
-            "name": name.replace("​", ""), "outfit": info.get("outfit", ""),
+            "name": name.replace("\u200b", ""), "outfit": info.get("outfit", ""),
             "kind": info.get("kind") or ("Sprite rig" if key in RIGS else "Spine"),
             "card": info.get("card", ""), "bytes": os.path.getsize(path), "format": "rig" if key in RIGS else "spine",
             "extracted": os.path.isfile(os.path.join(cache, "models", key, "extract.json")),

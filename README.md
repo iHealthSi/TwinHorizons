@@ -2,22 +2,22 @@
 
 An offline game for Windows and Android: one game, two stories, no account and no connection.
 
-This repository holds only the publisher's own code. It contains no game files, no code of any other game and no artwork but our own logo.
-
-| Folder | What it is |
-|---|---|
-| [`starter/`](starter/README.md) | the program that a player starts: the first screen, which takes the game file and unpacks it, the logo, and the Windows files around it. The game itself is a library in the game file and is not here |
-| [`pc/`](pc/README.md) | tools for a Windows PC: save manager, story editor, Live2D viewer, and a window that holds them all |
-| `tools/` | the unpack tool and the save tool that the PC tools use |
+This repository contains the starter source for version **0.2.19** and the tools for the earlier Android app. It does not include the game library, game data or saves.
 
 ## For players
 
-One small file for each platform is planned for the [Releases page](../../releases/latest). It asks for the game file, which you bring yourself, and says what to do.
-The release that is there now (0.0.8) belongs to the earlier app.
+Version 0.2.19 uses a Windows executable or an Android APK and a matching data file for that platform. Each starter can open a local data file. Keep your saves when you update.
 
-## The earlier app
+The 0.0.8 loader and activation codes belong to the earlier Android app. They cannot install 0.2.19.
 
-Up to 0.0.8 the game was a different app with a loader and activation codes. It is no longer developed. Its code and guide are in the branch [`legacy`](../../tree/legacy).
-The PC tools still read its files; they are being changed over to the current game.
+## For developers
 
-Licence: see [LICENSE](LICENSE).
+| Folder | Contents |
+|---|---|
+| [starter](starter/README.md) | Shared startup code, data installer, packer and Windows launchers |
+| [pc](pc/README.md) | Windows tools for the earlier app, including the save manager, story editor and model viewer |
+| [tools](tools/) | Pack, unpack and save utilities for the earlier app |
+
+The [earlier source and installation guide](../../tree/c26a595ccd6dad70675f60aeb7276e76983edc7a) remain available for 0.0.8. The tools in this repository do not edit 0.2.19 saves.
+
+See the [MIT licence](LICENSE).
