@@ -48,7 +48,7 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Build the tools web library
+      - name: Build Twin Horizons Tools
         run: dotnet build modkit/Tools.Web.csproj -c Release
 
       - name: Run the tools smoke test
