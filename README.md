@@ -84,5 +84,8 @@ On Windows, download `TwinHorizonsTools.exe` from the [releases page](../../rele
 - [Install, update, and back up saves](docs/setup.md)
 - [Use and create mods](docs/mods.md)
 - [Setting and lore overview (spoilers)](docs/lore.md)
+- [Contributing](CONTRIBUTING.md)
+- [Code of conduct](CODE_OF_CONDUCT.md)
+- [Security policy](SECURITY.md)
 
 See the [MIT licence](LICENSE).
