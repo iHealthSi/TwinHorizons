@@ -10,7 +10,7 @@ You must provide original game resources on your own.
 
 Version 0.2.2 uses a Windows executable or an Android APK and a matching data file for that platform. Each version uses its own data file to work.
 
-Download the starter from the [releases page](https://github.com/iHealthSi/TwinHorizons/releases); the matching data pack is linked there.
+Download the starter from the [releases page](../../releases); the matching data pack is linked there.
 
 See [CHANGELOG.md](CHANGELOG.md) for everything that changed since the last public release, v0.0.8.
 
@@ -75,7 +75,7 @@ Open the tools on a computer and select your installed game folder. You can brow
 Tools are currently only provided for the Windows version. Tools read the installed Windows game folder that the starter creates.
 Use the starter first to unpack the data.
 
-On Windows, download `TwinHorizonsTools.exe` from the [releases page](https://github.com/iHealthSi/TwinHorizons/releases). You can also build the tools from source with .NET 10. See the [build instructions](modkit/README.md) for the optional classic model renderer.
+On Windows, download `TwinHorizonsTools.exe` from the [releases page](../../releases). You can also build the tools from source with .NET 10. See the [build instructions](modkit/README.md) for the optional classic model renderer.
 
 ## Documentation
 
