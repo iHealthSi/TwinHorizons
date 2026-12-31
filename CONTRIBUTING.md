@@ -10,12 +10,19 @@ changelog. It does not include the game library, game data or saves.
 Thanks for wanting to help. I have no idea what I'm doing with this. Everything is vibecoded.
 if you want to help - find me, and come talk. 
 
+You're welcome to fork, rehost or build on this repository under the [MIT Licence](LICENSE).
+
+## Conduct
+
+Use common sense. Don't be an asshole. That's the whole rule.
+
+This applies wherever you contact the project — on GitHub, by email, or elsewhere.
+
 ## Before you open an issue
 
 - Search the existing issues first.
 - The game features a reporting feature. Button is alway on. Use it to generate report. reports are stored locally. It's not going to send anything anywhere unless you shose to share it.
 - Read [SECURITY.md](SECURITY.md) for what to report privately and what belongs in a public issue.
-- Read [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 
 ## What not to send
 
