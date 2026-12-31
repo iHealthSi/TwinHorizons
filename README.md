@@ -39,6 +39,27 @@ A graphics card of the GeForce GTX 1650 or Radeon RX 570 class is estimated to g
 | Graphics | Vulkan | Vulkan |
 | Storage | About 16 GB free during setup (5.9 GB data pack and 10.2 GB installed game) | More free space for saves and mods |
 
+## Updates
+
+There is no automatic updater. A new version is published as a new starter and a matching data pack for your platform. The saves stay.
+
+### Windows
+
+1. Close the game. Open **Manage saves** and use **Export** to keep a backup.
+2. Download the new `TwinHorizons.exe` and its Windows data pack (``).
+3. Put the new `TwinHorizons.exe` in the same folder as the current game, replacing the old starter. Do not move or delete the rest of the game folder (`bin`, `assets`, `saves`, `mods`).
+4. Start the new starter, choose **Open File**, and choose the new data pack. Only changed files are written; wait for setup to finish.
+5. Start the game. Your progress, settings and mods stay.
+
+### Android
+
+1. Open the game, open **Manage saves** and use **Export** to keep a backup.
+2. Download and install the new `TwinHorizons.apk` over the installed Twin Horizons app.
+3. Open the app. If it asks for new data, tap **Open File** and choose the new Android data pack (``).
+4. Wait for setup to finish. The save inside the app stays.
+
+The data pack must match the platform and the version. Setup can be stopped and resumed. Do not delete the `saves` folder on Windows, and do not uninstall the Android app before updating it. If the game cannot read a save, use **Manage saves > Load backup**.
+
 ## For developers
 
 | Folder | Contents |
