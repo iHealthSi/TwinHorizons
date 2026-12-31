@@ -74,6 +74,6 @@ Twin Horizons is now one offline program for Windows and Android, with two stori
 
 ### Release checks
 
-- PcTests 828 passed (1 skipped), UiTests 1,956 passed, ModKitTests 12 passed, texture-patch tests 5 passed, classic-view tests 7 passed, delivery tests 21 passed, uploader tests 16 passed, GCG-1 tiers 99 passed, isolation 0 ties.
+- PcTests 828 passed (1 skipped), UiTests 1,956 passed, ModKitTests 12 passed, texture-patch tests 5 passed, classic-view tests 7 passed, delivery tests 21 passed, uploader tests 16 passed, FIRST HORIZON tiers 99 passed, isolation 0 ties.
 - Clean installs from the release packs were tested on Windows and Android, and both stories are present in each.
 - The test PC: Intel Core Ultra 9 290HX Plus, 64 GB RAM, NVIDIA GeForce RTX 5090 Laptop GPU. The test phone: Samsung Galaxy S24+ (Exynos 2400), Android 17, 2340x1080.
