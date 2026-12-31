@@ -10,7 +10,7 @@ You must provide original game resources on your own.
 
 Version 0.2.2 uses a Windows executable or an Android APK and a matching data file for that platform. Each version uses its own data file to work.
 
-Download the starter from the [releases page](../../releases); the matching data pack is linked there.
+Download the starter from the [releases page](../../releases). The matching data pack is distributed separately.
 
 See [CHANGELOG.md](CHANGELOG.md) for everything that changed since the last public release, v0.0.8.
 
