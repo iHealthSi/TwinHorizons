@@ -18,7 +18,7 @@ Twin Horizons is now one offline program for Windows and Android, with two stori
 
 ### Install, data and saves
 
-- The small starters — `TwinHorizons.exe` on Windows and `TwinHorizons.apk` on Android — now contain only our own code and open-source parts. The game data is installed from a matching data pack: `` for Windows or `` for Android. Use **Open File** on the first screen to choose the pack; setup then works offline.
+- The small starters — `TwinHorizons.exe` on Windows and `TwinHorizons.apk` on Android — now contain only our own code and open-source parts. The game data is installed from a matching data pack for your platform. Use **Open File** on the first screen to choose the pack; setup then works offline.
 - Setup can be stopped and resumed. The starter keeps going from where it stopped and only writes the files or blocks that changed.
 - On Windows the game lives in one folder next to the starter (bin, assets, saves and mods). It needs no installation, no internet after setup, and the folder can be moved. It must be in a place where the game can write.
 - **Manage saves** (title screen and Settings): export, import (also a save from Android), load a backup, new game. Both stories use one save set; seven daily backups are kept. A second copy of the game on the same save is refused.

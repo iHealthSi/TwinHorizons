@@ -2,10 +2,10 @@
 
 Twin Horizons v0.2.2 ships for Windows and Android. On each platform, a starter installs the matching data pack and starts the game. Keep the two files for your platform together through setup.
 
-| Platform | Starter | Matching data pack |
-| --- | --- | --- |
-| Windows | TwinHorizons.exe |  |
-| Android | TwinHorizons.apk |  |
+| Platform | Starter |
+| --- | --- |
+| Windows | TwinHorizons.exe |
+| Android | TwinHorizons.apk |
 
 The starters have separate builds because the platforms use different runtimes and native libraries. An Android data pack and a Windows starter are incompatible. A starter can run setup after you download the two files. It can also start the installed game offline.
 

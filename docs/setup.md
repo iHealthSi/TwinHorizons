@@ -1,11 +1,11 @@
 # Install Twin Horizons
 
-Get the **v0.2.2** starter and data pack for your platform. The starter opens a local data pack. Installation and play work offline once you have both files.
+Get the **v0.2.2** starter for your platform, and find the data pack on your own. The starter opens a local data pack. Installation and play work offline once you have both files.
 
-| Platform | Starter | Data pack |
-| --- | --- | --- |
-| Windows | `TwinHorizons.exe` | `` |
-| Android | `TwinHorizons.apk` | `` |
+| Platform | Starter |
+| --- | --- |
+| Windows | `TwinHorizons.exe` |
+| Android | `TwinHorizons.apk` |
 
 ## Windows
 

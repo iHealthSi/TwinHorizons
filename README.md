@@ -10,7 +10,7 @@ You must provide original game resources on your own.
 
 Version 0.2.2 uses a Windows executable or an Android APK and a matching data file for that platform. Each version uses its own data file to work.
 
-Download the starter from the [releases page](../../releases). The matching data pack is distributed separately.
+Download the starter from the [releases page](../../releases). Datapacks: you need to find them on your own.
 
 See [CHANGELOG.md](CHANGELOG.md) for everything that changed since the last public release, v0.0.8.
 
@@ -48,7 +48,7 @@ There is no automatic updater. A new version is published as a new starter and a
 ### Windows
 
 1. Close the game. Open **Manage saves** and use **Export** to keep a backup.
-2. Download the new `TwinHorizons.exe` and its Windows data pack (``).
+2. Download the new `TwinHorizons.exe` and its Windows data pack.
 3. Put the new `TwinHorizons.exe` in the same folder as the current game, replacing the old starter. Do not move or delete the rest of the game folder (`bin`, `assets`, `saves`, `mods`).
 4. Start the new starter, choose **Open File**, and choose the new data pack. Only changed files are written; wait for setup to finish.
 5. Start the game. Your progress, settings and mods stay.
@@ -57,7 +57,7 @@ There is no automatic updater. A new version is published as a new starter and a
 
 1. Open the game, open **Manage saves** and use **Export** to keep a backup.
 2. Download and install the new `TwinHorizons.apk` over the installed Twin Horizons app.
-3. Open the app. If it asks for new data, tap **Open File** and choose the new Android data pack (``).
+3. Open the app. If it asks for new data, tap **Open File** and choose the new Android data pack.
 4. Wait for setup to finish. The save inside the app stays.
 
 The data pack must match the platform and the version. Setup can be stopped and resumed. Do not delete the `saves` folder on Windows, and do not uninstall the Android app before updating it. If the game cannot read a save, use **Manage saves > Load backup**.
