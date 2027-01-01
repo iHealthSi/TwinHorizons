@@ -16,8 +16,6 @@ See [CHANGELOG.md](CHANGELOG.md) for everything that changed since the last publ
 
 ## System requirements
 
-These are estimates. The game has been tested on one Windows laptop and on a Samsung Galaxy S24+ (Exynos 2400, Android 17, 2340x1080). Other hardware has not been benchmarked.
-
 ### Windows
 
 | | Minimum | Recommended |
