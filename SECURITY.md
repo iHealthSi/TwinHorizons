@@ -16,7 +16,7 @@ Report privately only when a problem could hurt another player's device, files, 
 - the Twin Horizons Tools local server being reachable or controllable from a webpage or another machine;
 - the game collecting or sending data anywhere without the user's explicit action, or exposing files it should not read.
 
-Do not open a public issue with details of one of these before it is fixed. Use GitHub's private vulnerability reporting from this repository's Security tab when it is available. Otherwise, email twlnhorizons@tutamail.com.
+Do not open a public issue with details of one of these before it is fixed. Use GitHub's private vulnerability reporting from this repository's Security tab when it is available. Otherwise, email twinhorizons@tutamail.com.
 
 Please include the version and platform (Windows or Android), what the problem is and who it can affect, and the steps to reproduce it. A proof of concept helps. Do not attach game files, saves, keys or other private data. Please give the maintainers time to look at the report before making it public.
 

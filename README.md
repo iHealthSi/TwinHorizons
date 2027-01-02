@@ -89,4 +89,4 @@ See the [MIT licence](LICENSE).
 
 ## Contact
 
-Questions, ideas, bug reports or anything else about Twin Horizons: open an issue or email twlnhorizons@tutamail.com.
+Questions, ideas, bug reports or anything else about Twin Horizons: open an issue or email twinhorizons@tutamail.com.
